@@ -6,11 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/url"
-	"path/filepath"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 var (
@@ -30,32 +26,14 @@ type Store struct {
 	now func() time.Time
 }
 
-// Open opens a SQLite file, or :memory: for tests.
+// Open opens a SQLite file (or :memory: for tests), creating it if necessary
+// and migrating the legacy schema before serving requests.
 func Open(path string) (*Store, error) {
-	if path == "" {
-		return nil, errors.New("empty quota database path")
-	}
-	dsn := path
-	if path != ":memory:" {
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			return nil, err
-		}
-		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
-		dsn = uri.String()
-	}
-	db, err := sql.Open("sqlite", dsn+"?_txlock=immediate&_pragma=busy_timeout(5000)")
+	db, err := openDB(path, true)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS quota_usage (
- id INTEGER PRIMARY KEY AUTOINCREMENT, bucket TEXT NOT NULL,
- at_ns INTEGER NOT NULL, tokens INTEGER NOT NULL, pending INTEGER NOT NULL);
- CREATE INDEX IF NOT EXISTS quota_bucket ON quota_usage(bucket, at_ns);
- CREATE INDEX IF NOT EXISTS quota_time ON quota_usage(at_ns);
- CREATE TABLE IF NOT EXISTS quota_cooldown (bucket TEXT PRIMARY KEY, until_ns INTEGER NOT NULL);`)
-	if err != nil {
+	if err := migrate(context.Background(), db, true); err != nil {
 		db.Close()
 		return nil, err
 	}
