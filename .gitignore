@@ -1,0 +1,12 @@
+/.docs/
+/.ana/
+/.env
+/.env.*
+!/.env.example
+/config.yaml
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+/bin/
+/para
