@@ -163,7 +163,7 @@ func New(opts Options) http.Handler {
 				return
 			}
 			fmt.Fprintln(w, "ok")
-		case "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
+		case "/admin/codex", "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
 			if opts.LocalOnly {
 				if !loopbackHost(r.Host) {
 					http.Error(w, "루프백 주소로 접속하세요.", http.StatusForbidden)
@@ -183,7 +183,7 @@ func New(opts Options) http.Handler {
 					return
 				}
 			}
-			if r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {
+			if r.URL.Path == "/admin/codex" || r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {
 				if opts.Operator == nil {
 					http.NotFound(w, r)
 					return

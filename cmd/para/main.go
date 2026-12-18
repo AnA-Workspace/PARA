@@ -30,7 +30,7 @@ import (
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to the PARA catalog")
 	localAdmin := flag.Bool("local-admin", false, "allow unauthenticated administration on an explicitly configured loopback listener")
-	codexGateway := flag.Bool("codex-gateway", false, "enable ChatGPT sign-in passthrough on an explicitly configured loopback listener")
+	codexGateway := flag.Bool("codex-gateway", true, "enable ChatGPT sign-in passthrough on an explicitly configured loopback listener")
 	flag.Parse()
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	if err := run(*configPath, serverOptions{localAdmin: *localAdmin, codexGateway: *codexGateway}, logger); err != nil {
@@ -53,9 +53,7 @@ func run(configPath string, opts serverOptions, logger *slog.Logger) error {
 	if opts.localAdmin && !explicitLoopback(configPath, cfg.Listen) {
 		return errors.New("-local-admin requires an explicit loopback IP:port in server.listen")
 	}
-	if opts.codexGateway && !explicitLoopback(configPath, cfg.Listen) {
-		return errors.New("-codex-gateway requires an explicit loopback IP:port in server.listen")
-	}
+	opts.codexGateway = opts.codexGateway && explicitLoopback(configPath, cfg.Listen)
 	handler, closeStores, err := openHandler(cfg, os.Getenv("PARA_ADMIN_KEY"), opts, logger)
 	if err != nil {
 		return err
@@ -135,6 +133,15 @@ func openHandler(cfg *catalog.Config, adminKey string, opts serverOptions, logge
 			digest := sha256.Sum256([]byte(key))
 			return subtle.ConstantTimeCompare(digest[:], adminDigest[:]) == 0 && api.ValidClientKey(ctx, key)
 		}, opts.codexTransport)
+		upstream := codexAPI
+		codexAPI = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			enabled, err := state.CodexEnabled(r.Context())
+			if err != nil || !enabled {
+				http.NotFound(w, r)
+				return
+			}
+			upstream.ServeHTTP(w, r)
+		})
 	}
 	handler := routes(api, store, admin.Options{
 		Key: adminKey, LocalOnly: opts.localAdmin, Operator: state, DefaultStrategy: cfg.Strategy,

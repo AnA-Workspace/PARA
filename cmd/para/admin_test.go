@@ -162,13 +162,15 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 	}
 
 	adminAuth := "basic:" + testAdminKey
-	for _, path := range []string{"/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke"} {
+	for _, path := range []string{"/admin/codex", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke"} {
 		check("POST", path, "", "", 401)
 		check("POST", path, testAPIKey, "", 401)
 		check("GET", path, adminAuth, "", 405)
 	}
 	check("GET", "/admin/", adminAuth, "", 200, "현재 전략: <code>ordered</code>", "YAML 기본값: <code>ordered</code>")
 	adminPost(t, server, "/admin/strategy", testAdminKey, "https://other.example", "cross-site", "strategy=adaptive", 403)
+	adminPost(t, server, "/admin/codex", testAdminKey, "https://other.example", "cross-site", "enabled=true", 403)
+	adminPost(t, server, "/admin/codex", testAdminKey, server.URL, "", "enabled=true", 303)
 	adminPost(t, server, "/admin/strategy", testAdminKey, server.URL, "", "strategy=adaptive", 303)
 	adminPost(t, server, "/admin/strategy", testAdminKey, server.URL, "", "strategy=unknown", 400)
 	adminPost(t, server, "/admin/keys/issue", testAdminKey, server.URL, "", "label="+strings.Repeat("x", 1024), 413)

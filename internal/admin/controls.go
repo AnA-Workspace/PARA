@@ -11,6 +11,7 @@ import (
 )
 
 type controls struct {
+	CodexEnabled     bool
 	Current, Default string
 	Strategies       []string
 	Keys             []operator.Key
@@ -28,7 +29,11 @@ func loadControls(ctx context.Context, store *operator.Store, defaultStrategy st
 	if err != nil {
 		return nil, err
 	}
-	return &controls{Current: current, Default: defaultStrategy, Strategies: operator.Strategies(), Keys: keys}, nil
+	enabled, err := store.CodexEnabled(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &controls{CodexEnabled: enabled, Current: current, Default: defaultStrategy, Strategies: operator.Strategies(), Keys: keys}, nil
 }
 
 func writeOperator(w http.ResponseWriter, r *http.Request, csrf *http.CrossOriginProtection, store *operator.Store) {
@@ -61,6 +66,8 @@ func writeOperator(w http.ResponseWriter, r *http.Request, csrf *http.CrossOrigi
 	ctx := r.Context()
 	var err error
 	switch r.URL.Path {
+	case "/admin/codex":
+		err = store.SetCodexEnabled(ctx, r.PostForm.Get("enabled") == "true")
 	case "/admin/strategy":
 		err = store.SetStrategy(ctx, r.PostForm.Get("strategy"))
 	case "/admin/keys/revoke":

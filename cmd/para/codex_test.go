@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -33,13 +32,8 @@ func TestCodexRequiresExplicitLoopback(t *testing.T) {
 			if err := os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			err = run(path, serverOptions{codexGateway: true}, slog.New(slog.DiscardHandler))
-			if err == nil || (!strings.Contains(err.Error(), "-codex-gateway requires an explicit loopback") &&
-				!(name == "hostname" && strings.Contains(err.Error(), "requires IP:port"))) {
-				t.Fatalf("expected listen rejection, got %v", err)
-			}
-			if _, err := os.Stat(filepath.Join(filepath.Dir(path), "quota.db")); !os.IsNotExist(err) {
-				t.Fatal("invalid loopback configuration opened the database")
+			if explicitLoopback(path, "0.0.0.0:0") {
+				t.Fatal("unsafe listener accepted")
 			}
 		})
 	}

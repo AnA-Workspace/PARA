@@ -28,6 +28,15 @@
       <button type="submit">저장</button>
     </form>
   </section>
+  <section aria-labelledby="codex">
+    <h2 id="codex">Codex · ChatGPT 로그인 라우팅</h2>
+    <form method="post" action="/admin/codex">
+      <label><input type="checkbox" name="enabled" value="true" {{if .CodexEnabled}}checked{{end}}>기본 활성화</label>
+      <button type="submit">저장</button>
+    </form>
+    <p>저장 후 즉시 적용됩니다. 명시적 루프백 리스너에서만 사용할 수 있습니다. 전체 인터페이스 HTTP 서버에서는 사용할 수 없습니다.</p>
+    <p>클라이언트 주소는 루프백 서버 주소의 /codex입니다. PARA 호출 키와 별도로 Codex 클라이언트에서 ChatGPT 로그인이 필요합니다. ChatGPT 자격 증명은 저장하지 않습니다. 서버의 -codex-gateway=false 옵션은 저장 설정보다 우선합니다.</p>
+  </section>
   <section aria-labelledby="keys">
     <h2 id="keys">PARA 호출 키</h2>
     <p>이 서버의 API를 호출하는 클라이언트용 키입니다. 공급자 API 키나 관리자 로그인 키가 아닙니다. 공급자 인증 정보는 서버 설정에서 관리합니다.</p>
