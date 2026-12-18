@@ -1,0 +1,130 @@
+package catalog
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func fixture(t *testing.T) string {
+	t.Helper()
+	t.Setenv("SERVER_KEY", "secret-server")
+	t.Setenv("KEY_A", "secret-A")
+	t.Setenv("KEY_B", "secret-B")
+	t.Setenv("KEY_C", "secret-C")
+	return strings.ReplaceAll(`server: {db_path: test.db, api_key_env: SERVER_KEY}
+providers:
+- id: groq
+  enabled: true
+  api_key_env: KEY_A
+  no_paid_overflow: true
+  group: common
+  limits: {rpm: 2, rpd: 50, tpm: 100}
+  models:
+  - {id: a, data_use: no_train, free_verified: true, evidence: https://console.groq.com/docs, verified_at: DATE}
+  - {id: b, data_use: unknown, free_verified: true, evidence: https://console.groq.com/docs, verified_at: DATE}
+- id: openrouter
+  enabled: true
+  api_key_env: KEY_B
+  no_paid_overflow: true
+  group: common
+  limits: {rpm: 2, rpd: 50, tpm: 100}
+  models:
+  - {id: 'org/c:free', data_use: no_train, free_verified: true, evidence: https://openrouter.ai/docs, verified_at: DATE}
+- id: gemini
+  enabled: true
+  api_key_env: KEY_C
+  no_paid_overflow: true
+  group: gemini
+  limits: {rpm: 3, rpd: 60, tpm: 150}
+  models:
+  - {id: d, data_use: may_train, free_verified: true, evidence: https://aistudio.google.com/docs/pricing, verified_at: DATE}
+`, "DATE", time.Now().UTC().Format(time.DateOnly))
+}
+
+func load(t *testing.T, text string) (*Config, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return Load(path)
+}
+
+func TestRoutes(t *testing.T) {
+	text := fixture(t)
+	c, err := load(t, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pin = "openrouter/org/c:free"
+	if c.Listen != "127.0.0.1:8080" || c.DBPath != "test.db" || c.RouterKey != "secret-server" || !slices.Equal(c.Models(), []string{Auto, "groq/a", pin}) {
+		t.Fatal(c.Models())
+	}
+	if len(c.Candidates("groq/b"))+len(c.Candidates("gemini/d"))+len(c.Candidates("org/c:free")) != 0 {
+		t.Fatal("unexpected pin")
+	}
+	routes := c.Candidates(Auto)
+	pinned := c.Candidates(pin)
+	if len(routes) != 2 || routes[0].ID() != "groq/a" || routes[0].Group != "common" || routes[0].Limits != (Limits{2, 50, 100}) || len(pinned) != 1 || pinned[0] != routes[1] || pinned[0].APIKey != "secret-B" {
+		t.Fatal("wrong routing or credentials")
+	}
+	routes[1] = Candidate{}
+	if got := c.Candidates(pin); len(got) != 1 || got[0] != pinned[0] {
+		t.Fatal("changing the returned candidates changed the catalog")
+	}
+	c.routes[1].verified = time.Now().AddDate(0, 0, -31)
+	if len(c.Candidates(pin)) != 0 || len(c.Models()) != 2 {
+		t.Fatal("expired pin")
+	}
+	t.Setenv("KEY_B", "")
+	c, err = load(t, strings.ReplaceAll(text, "data_use:", "allow_data_use: true, data_use:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(c.Models(), []string{Auto, "groq/a", "groq/b", "gemini/d"}) {
+		t.Fatal(c.Models())
+	}
+}
+
+func TestRejected(t *testing.T) {
+	text := fixture(t)
+	now := time.Now().UTC()
+	for _, pair := range [][2]string{
+		{"SERVER_KEY", "BAD-KEY"}, {"KEY_B", "KEY_A"}, {"KEY_B", "SERVER_KEY"}, {"test.db", ":memory:"},
+		{"id: groq", "id: other"}, {"id: gemini", "id: groq"}, {"id: b,", "id: a,"},
+		{"no_paid_overflow: true", "no_paid_overflow: false"}, {"no_paid_overflow: true", "no_paid_overflow: on"},
+		{"free_verified: true", "free_verified: false"}, {"free_verified: true", "free_verified: 'true'"},
+		{"no_train", "maybe"}, {"org/c:free", "org/c"}, {"org/c:free", "org/c:free:free"}, {"org/c:free", "org/c:freeX"},
+		{"https://console.groq.com", "http://console.groq.com"}, {"console.groq.com", "console.groq.com.evil"}, {"console.groq.com", "openrouter.ai"},
+		{now.Format(time.DateOnly), now.AddDate(0, 0, -30).Format(time.DateOnly)}, {now.Format(time.DateOnly), now.AddDate(0, 0, 1).Format(time.DateOnly)},
+		{"rpm: 2", "rpm: 1"}, {"tpm: 150", "tpm: 0"}, {"tpm: 150", "tpm: 150.5"}, {"tpm: 150", "tpm: secret-invalid"},
+		{"enabled: true", "enabled: true\n  base_url: https://secret-invalid"}, {"enabled: true", "enabled: true\n  enabled: true"}, {"providers:", "providers: []\n---\nproviders:"},
+	} {
+		_, err := load(t, strings.Replace(text, pair[0], pair[1], 1))
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("expected safe error for %s", pair[0])
+		}
+	}
+	t.Setenv("SERVER_KEY", "")
+	if _, err := load(t, text); err == nil {
+		t.Fatal("missing router key accepted")
+	}
+}
+
+func TestExample(t *testing.T) {
+	t.Setenv("PARA_API_KEY", "router")
+	t.Setenv("GROQ_API_KEY", "groq")
+	t.Setenv("OPENROUTER_API_KEY", "openrouter")
+	t.Setenv("GEMINI_API_KEY", "gemini")
+	c, err := Load("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Models()) != 0 {
+		t.Fatal("example should be disabled")
+	}
+}
