@@ -12,6 +12,42 @@
     {{if .Logo}}<img src="{{.Logo}}" alt="" width="28" height="28">{{end}}
     <h1>PARA 관리</h1>
   </header>
+  {{with .Controls}}
+  <section aria-labelledby="routing">
+    <h2 id="routing">free/auto 라우팅</h2>
+    <p>현재 전략: <code>{{.Current}}</code> · YAML 기본값: <code>{{.Default}}</code></p>
+    <form method="post" action="/admin/strategy">
+      <label for="strategy">전략</label>
+      <select id="strategy" name="strategy">
+        {{range .Strategies}}<option value="{{.}}"{{if eq . $.Controls.Current}} selected{{end}}>{{.}}</option>{{end}}
+      </select>
+      <button type="submit">저장</button>
+    </form>
+  </section>
+  <section aria-labelledby="keys">
+    <h2 id="keys">API 호출 키</h2>
+    <p>OpenAI SDK의 <code>base_url</code>(Python) 또는 <code>baseURL</code>(JavaScript)에 이 서버의 주소 뒤에 <code>/v1</code>을 붙여 입력하고, 발급한 키를 <code>api_key</code> 또는 <code>apiKey</code>로 설정하세요.</p>
+    <p>키는 발급 직후 한 번만 표시됩니다. 이름에는 비밀 정보를 입력하지 마세요.</p>
+    <form method="post" action="/admin/keys/issue">
+      <label for="label">키 이름</label>
+      <input id="label" name="label" maxlength="128" required>
+      <button type="submit">키 발급</button>
+    </form>
+    {{if .Keys}}
+    <div class="table" tabindex="0" role="region" aria-labelledby="keys">
+      <table>
+        <thead><tr><th scope="col">이름</th><th scope="col">공개 ID</th><th scope="col">발급 시각</th><th scope="col">관리</th></tr></thead>
+        <tbody>{{range .Keys}}<tr>
+          <th scope="row">{{.Label}}</th><td><code>{{.ID}}</code></td><td>{{utc .CreatedAt}}</td>
+          <td><form method="post" action="/admin/keys/revoke">
+            <button type="submit" name="id" value="{{.ID}}" aria-label="{{.Label}} 키 폐기">폐기</button>
+          </form></td>
+        </tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<p>발급된 활성 키가 없습니다.</p>{{end}}
+  </section>
+  {{end}}
   <section aria-labelledby="requests">
     <h2 id="requests">요청 집계</h2>
     {{with .Counters}}
@@ -61,3 +97,20 @@
 </main>
 </body>
 </html>
+{{define "issued"}}<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PARA API 키 발급</title>
+  <style>{{.CSS}}</style>
+</head>
+<body>
+<main>
+  <h1>API 키 발급</h1>
+  <p>{{.Label}} 키를 발급했습니다. 지금 복사하세요. 발급값은 다시 조회할 수 없습니다.</p>
+  <p><code id="issued-key">{{.Key}}</code></p>
+  <p><a href="/admin/">관리 화면으로 돌아가기</a></p>
+</main>
+</body>
+</html>{{end}}

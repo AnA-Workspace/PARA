@@ -28,3 +28,7 @@ table { border-collapse: collapse; width: 100%; text-align: left; }
 th, td { border-bottom: 1px solid var(--rule); padding: .55rem .85rem .55rem 0; white-space: nowrap; }
 thead th { color: var(--quiet); font-weight: 600; }
 dd, td { font-variant-numeric: tabular-nums; }
+form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .65rem; }
+td form { margin: 0; }
+input, select, button { font: inherit; }
+#issued-key { overflow-wrap: anywhere; }
