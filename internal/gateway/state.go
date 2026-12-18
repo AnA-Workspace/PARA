@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"cmp"
+	"context"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -106,10 +107,11 @@ type RouteState struct {
 }
 
 func (g *gateway) Snapshot() Snapshot {
+	strategy := g.strategy(context.Background())
 	now := time.Now()
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	s := Snapshot{Strategy: g.config.Strategy, Requests: g.nextID.Load(), Succeeded: g.succeeded.Load(), Failed: g.failed.Load(), Routes: []RouteState{}}
+	s := Snapshot{Strategy: strategy, Requests: g.nextID.Load(), Succeeded: g.succeeded.Load(), Failed: g.failed.Load(), Routes: []RouteState{}}
 	for _, r := range g.config.Revalidate(now) {
 		b := g.circuits[r.Provider]
 		o := g.observed[r.Provider+"/"+r.Model]
@@ -165,11 +167,22 @@ func (g *gateway) finish(c catalog.Candidate, t ticket, result provider.Result, 
 	g.circuits[c.Provider] = b
 }
 
-func (g *gateway) order(candidates []catalog.Candidate) {
+func (g *gateway) strategy(ctx context.Context) string {
+	if g.operator != nil {
+		ctx, cancel := context.WithTimeout(ctx, operatorTimeout)
+		defer cancel()
+		if strategy, err := g.operator.Strategy(ctx); err == nil && strategy != "" {
+			return strategy
+		}
+	}
+	return g.config.Strategy
+}
+
+func (g *gateway) order(candidates []catalog.Candidate, strategy string) {
 	if len(candidates) < 2 {
 		return
 	}
-	switch g.config.Strategy {
+	switch strategy {
 	case "weighted":
 		// Independent exponential clocks give a weighted draw without replacement.
 		type weighted struct {
@@ -189,7 +202,7 @@ func (g *gateway) order(candidates []catalog.Candidate) {
 		defer g.mu.RUnlock()
 		slices.SortStableFunc(candidates, func(a, b catalog.Candidate) int {
 			x, y := g.observed[a.ID()], g.observed[b.ID()]
-			if g.config.Strategy == "adaptive" {
+			if strategy == "adaptive" {
 				if bySuccess := cmp.Compare(y.rate, x.rate); bySuccess != 0 {
 					return bySuccess
 				}

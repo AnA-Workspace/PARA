@@ -204,18 +204,16 @@ func TestCircuitAndOrdering(t *testing.T) {
 	g.observed[a.ID()] = observations{latency: time.Millisecond, rate: .25}
 	g.observed[b.ID()] = observations{latency: time.Second, rate: .9}
 	for strategy, want := range map[string]string{"ordered": "a", "fastest": "a", "adaptive": "b"} {
-		g.config.Strategy = strategy
 		candidates := []catalog.Candidate{a, b}
-		g.order(candidates)
+		g.order(candidates, strategy)
 		if candidates[0].Model != want {
 			t.Errorf("%s chose %s", strategy, candidates[0].Model)
 		}
 	}
-	g.config.Strategy = "weighted"
 	wins := 0
 	for range 1000 {
 		candidates := []catalog.Candidate{a, b}
-		g.order(candidates)
+		g.order(candidates, "weighted")
 		if candidates[0] == candidates[1] {
 			t.Fatal("sampling with replacement")
 		}
