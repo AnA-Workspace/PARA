@@ -1,34 +1,44 @@
 :root {
   color-scheme: light dark;
-  --rule: #cecbd3;
-  --quiet: #5c5663;
+  --bg: #f5f6f8; --surface: #fff; --ink: #171717; --quiet: #475569;
+  --rule: #d1d5db; --action: #171717; --on-action: #fff; --danger: #b91c1c; --focus: #2563eb;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --rule: #514b56; --quiet: #c2bac8; }
+  :root { --bg: #111318; --surface: #1b1e25; --ink: #f3f4f6; --quiet: #bdc7d6; --rule: #596272; --action: #f3f4f6; --on-action: #171717; --danger: #fca5a5; --focus: #93c5fd; }
 }
 * { box-sizing: border-box; }
-body {
-  margin: 0;
-  background: Canvas;
-  color: CanvasText;
-  font: 1rem/1.55 system-ui, sans-serif;
-}
-main { max-width: 72rem; margin: auto; padding: 2rem clamp(1rem, 4vw, 3rem) 3rem; }
-header { display: flex; align-items: center; gap: .65rem; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 1rem/1.6 system-ui, sans-serif; }
+main { max-width: 80rem; margin: auto; padding: 2rem clamp(1rem, 4vw, 3rem) 4rem; }
+header { display: flex; align-items: center; gap: .75rem; }
 h1, h2, p, dl, dd { margin: 0; }
-h1 { font-size: 1.55rem; }
-h2 { font-size: 1.1rem; }
-p { color: var(--quiet); margin-top: .45rem; }
-section { border-top: 1px solid var(--rule); margin-top: 1.5rem; padding-top: 1.15rem; }
-dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem 1.5rem; margin-top: .75rem; }
+h1 { font-size: 1.75rem; letter-spacing: -.04em; }
+h2 { font-size: 1.2rem; }
+p { color: var(--quiet); margin-top: .5rem; overflow-wrap: anywhere; }
+.intro { margin-top: .75rem; }
+nav { display: flex; flex-wrap: wrap; gap: .5rem; border-bottom: 1px solid var(--rule); padding: 1rem 0; margin-bottom: 1.5rem; }
+a { color: var(--ink); text-underline-offset: .25em; }
+nav a { padding: .6rem .85rem; text-decoration: none; min-height: 44px; }
+nav a:hover { background: var(--surface); text-decoration: underline; }
+section { background: var(--surface); border: 1px solid var(--rule); border-radius: .5rem; margin-top: 1rem; padding: clamp(1rem, 3vw, 1.5rem); scroll-margin-top: 1rem; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 1rem; margin-top: 1rem; }
+dl div { border-left: 3px solid var(--rule); padding-left: 1rem; }
 dt { color: var(--quiet); }
-dd { font-size: 1.4rem; font-weight: 650; }
-.table { margin-top: .55rem; overflow: auto; }
+dd { font-size: 2rem; font-weight: 650; }
+.table { margin-top: 1rem; overflow: auto; }
 table { border-collapse: collapse; width: 100%; text-align: left; }
-th, td { border-bottom: 1px solid var(--rule); padding: .55rem .85rem .55rem 0; white-space: nowrap; }
+th, td { border-bottom: 1px solid var(--rule); padding: .85rem 1rem .85rem 0; white-space: nowrap; }
 thead th { color: var(--quiet); font-weight: 600; }
 dd, td { font-variant-numeric: tabular-nums; }
-form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .65rem; }
+form { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-top: 1rem; }
 td form { margin: 0; }
-input, select, button { font: inherit; }
-#issued-key { overflow-wrap: anywhere; }
+input, select, button, textarea { font: inherit; min-height: 44px; border: 1px solid var(--rule); border-radius: .3rem; padding: .55rem .8rem; max-width: 100%; }
+input, select, textarea { background: var(--surface); color: var(--ink); }
+button { background: var(--action); color: var(--on-action); border-color: var(--action); cursor: pointer; }
+button:hover { opacity: .8; }
+button:active { opacity: .65; }
+button.danger { background: var(--surface); color: var(--danger); border-color: var(--danger); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+#issued-key { display: block; width: 100%; margin-top: .75rem; font-family: monospace; overflow-wrap: anywhere; }
+.skip { position: absolute; left: 1rem; top: -10rem; padding: .75rem; background: var(--surface); }
+.skip:focus { top: .5rem; }
+@media (max-width: 40rem) { form > label { flex-basis: 100%; } form > input, form > select { flex: 1; min-width: 0; } h1 { font-size: 1.5rem; } }

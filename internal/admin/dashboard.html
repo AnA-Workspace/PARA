@@ -7,14 +7,18 @@
   <style>{{.CSS}}</style>
 </head>
 <body>
-<main>
+<a class="skip" href="#main">본문으로 건너뛰기</a>
+<main id="main">
   <header>
     {{if .Logo}}<img src="{{.Logo}}" alt="" width="28" height="28">{{end}}
     <h1>PARA 관리</h1>
   </header>
+  <p class="intro">라우팅 설정과 호출 키를 관리하고 공급자 사용 현황을 확인하세요.</p>
+  <nav aria-label="관리 메뉴"><a href="#routing">라우팅</a><a href="#keys">호출 키</a><a href="#requests">요청 집계</a><a href="#providers">공급자</a><a href="#models">모델</a><a href="#quotas">할당량</a></nav>
   {{with .Controls}}
   <section aria-labelledby="routing">
-    <h2 id="routing">free/auto 라우팅</h2>
+    <h2 id="routing">라우팅 전략</h2>
+    <p>free/auto 모델 요청에 적용할 전략을 선택하세요. 무료 정책은 그대로 적용됩니다.</p>
     <p>현재 전략: <code>{{.Current}}</code> · YAML 기본값: <code>{{.Default}}</code></p>
     <form method="post" action="/admin/strategy">
       <label for="strategy">전략</label>
@@ -25,12 +29,13 @@
     </form>
   </section>
   <section aria-labelledby="keys">
-    <h2 id="keys">API 호출 키</h2>
+    <h2 id="keys">PARA 호출 키</h2>
+    <p>이 서버의 API를 호출하는 클라이언트용 키입니다. 공급자 API 키나 관리자 로그인 키가 아닙니다. 공급자 인증 정보는 서버 설정에서 관리합니다.</p>
     <p>OpenAI SDK의 <code>base_url</code>(Python) 또는 <code>baseURL</code>(JavaScript)에 이 서버의 주소 뒤에 <code>/v1</code>을 붙여 입력하고, 발급한 키를 <code>api_key</code> 또는 <code>apiKey</code>로 설정하세요.</p>
-    <p>키는 발급 직후 한 번만 표시됩니다. 이름에는 비밀 정보를 입력하지 마세요.</p>
+    <p id="label-help">키는 발급 직후 한 번만 표시됩니다. 이름은 한글 약 42자(128바이트) 이내로 입력하세요. 비밀 정보는 넣지 마세요.</p>
     <form method="post" action="/admin/keys/issue">
       <label for="label">키 이름</label>
-      <input id="label" name="label" maxlength="128" required>
+      <input id="label" name="label" maxlength="128" aria-describedby="label-help" autocomplete="off" required>
       <button type="submit">키 발급</button>
     </form>
     {{if .Keys}}
@@ -40,7 +45,7 @@
         <tbody>{{range .Keys}}<tr>
           <th scope="row">{{.Label}}</th><td><code>{{.ID}}</code></td><td>{{utc .CreatedAt}}</td>
           <td><form method="post" action="/admin/keys/revoke">
-            <button type="submit" name="id" value="{{.ID}}" aria-label="{{.Label}} 키 폐기">폐기</button>
+            <button type="submit" name="id" value="{{.ID}}" aria-label="{{.Label}} 키 폐기" class="danger">폐기</button>
           </form></td>
         </tr>{{end}}</tbody>
       </table>
@@ -109,7 +114,9 @@
 <main>
   <h1>API 키 발급</h1>
   <p>{{.Label}} 키를 발급했습니다. 지금 복사하세요. 발급값은 다시 조회할 수 없습니다.</p>
-  <p><code id="issued-key">{{.Key}}</code></p>
+  <label for="issued-key">발급된 호출 키 (복사 후 안전하게 보관하세요)</label>
+  <textarea id="issued-key" readonly rows="3" spellcheck="false" autocomplete="off">{{.Key}}</textarea>
+  <p>SDK의 API 키에 이 값을 사용하세요. 관리자 인증이나 공급자 인증에는 사용할 수 없습니다.</p>
   <p><a href="/admin/">관리 화면으로 돌아가기</a></p>
 </main>
 </body>

@@ -149,7 +149,9 @@ func New(opts Options) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", csp)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		// no-referrer makes Chromium serialize public HTTP form origins as null.
+		// same-origin preserves CSRF provenance without leaking referrers off-site.
+		w.Header().Set("Referrer-Policy", "same-origin")
 		switch r.URL.Path {
 		case "/healthz":
 			if !checkGET(w, r) {
