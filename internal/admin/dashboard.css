@@ -1,0 +1,30 @@
+:root {
+  color-scheme: light dark;
+  --rule: #cecbd3;
+  --quiet: #5c5663;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --rule: #514b56; --quiet: #c2bac8; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: Canvas;
+  color: CanvasText;
+  font: 1rem/1.55 system-ui, sans-serif;
+}
+main { max-width: 72rem; margin: auto; padding: 2rem clamp(1rem, 4vw, 3rem) 3rem; }
+header { display: flex; align-items: center; gap: .65rem; }
+h1, h2, p, dl, dd { margin: 0; }
+h1 { font-size: 1.55rem; }
+h2 { font-size: 1.1rem; }
+p { color: var(--quiet); margin-top: .45rem; }
+section { border-top: 1px solid var(--rule); margin-top: 1.5rem; padding-top: 1.15rem; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem 1.5rem; margin-top: .75rem; }
+dt { color: var(--quiet); }
+dd { font-size: 1.4rem; font-weight: 650; }
+.table { margin-top: .55rem; overflow: auto; }
+table { border-collapse: collapse; width: 100%; text-align: left; }
+th, td { border-bottom: 1px solid var(--rule); padding: .55rem .85rem .55rem 0; white-space: nowrap; }
+thead th { color: var(--quiet); font-weight: 600; }
+dd, td { font-variant-numeric: tabular-nums; }
