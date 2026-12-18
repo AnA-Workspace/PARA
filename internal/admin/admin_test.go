@@ -152,3 +152,12 @@ func TestEmptyDashboard(t *testing.T) {
 		}
 	}
 }
+
+// Chromium on insecure non-loopback HTTP suppresses form Origin with
+// no-referrer. Keep the policy that permits strict same-origin form writes.
+func TestFormReferrerPolicy(t *testing.T) {
+	w := request(New(Options{Key: testKey}), "GET", "/admin/", "admin", testKey)
+	if got := w.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("public HTTP forms need same-origin policy, got %q", got)
+	}
+}
