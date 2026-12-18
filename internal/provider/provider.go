@@ -28,6 +28,7 @@ type Client struct{ Transport http.RoundTripper }
 type Result struct {
 	Body        []byte // Validated non-stream response; caller writes it.
 	Started     bool   // Never retry or write a new response if true, even on error.
+	Dispatched  bool   // A transport attempt began; delivery to the provider may be unknown.
 	TotalTokens int    // Zero means unknown: retain the reservation.
 }
 
@@ -113,6 +114,10 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 		transport = http.DefaultTransport
 	}
 	// RoundTrip returns the original response even when it advertises a redirect.
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	result.Dispatched = true
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -166,14 +171,13 @@ func (r *Result) validate(data []byte, stream bool) bool {
 			Delta   *struct{ Content *string }
 			Finish  string `json:"finish_reason"`
 		}
-		Usage usage
-		Groq  struct{ Usage usage } `json:"x_groq"`
+		Usage *usage
+		Groq  struct{ Usage *usage } `json:"x_groq"`
 	}
 	if !utf8.Valid(data) || json.Unmarshal(data, &v) != nil || hasError(v.Error) || v.Choices == nil {
 		return false
 	}
-	total := max(v.Usage.Total, v.Groq.Usage.Total)
-	if len(v.Choices) == 0 && (!stream || total <= 0 || !r.Started) {
+	if len(v.Choices) == 0 && (!stream || v.Usage == nil && v.Groq.Usage == nil || !r.Started) {
 		return false
 	}
 	for _, choice := range v.Choices {
@@ -188,7 +192,11 @@ func (r *Result) validate(data []byte, stream bool) bool {
 			return false
 		}
 	}
-	r.TotalTokens = max(r.TotalTokens, total)
+	for _, u := range []*usage{v.Usage, v.Groq.Usage} {
+		if u != nil {
+			r.TotalTokens = max(r.TotalTokens, u.Total)
+		}
+	}
 	return true
 }
 
@@ -254,7 +262,7 @@ func relay(ctx context.Context, w http.ResponseWriter, body io.Reader, result *R
 		frame.WriteString("\n\n")
 		if !result.Started {
 			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Cache-Control", "no-store")
 			result.Started = true
 		}
 		if _, err := frame.WriteTo(w); err != nil || controller.Flush() != nil {

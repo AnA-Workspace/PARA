@@ -1,0 +1,62 @@
+# PARA
+
+PARA는 Groq, OpenRouter, Gemini의 검증된 무료 텍스트 모델을 하나의 OpenAI 호환 API로 제공하는 Go 게이트웨이다.
+
+## 실행
+
+Go 1.25 이상에서 빌드한다. 예제 설정은 모든 공급자를 비활성화한 상태다.
+
+```sh
+cp config.example.yaml config.yaml
+read -rs PARA_API_KEY
+export PARA_API_KEY
+CGO_ENABLED=0 go build -o bin/para ./cmd/para
+./bin/para -config config.yaml
+```
+
+기본 주소는 `http://127.0.0.1:8080/v1`이다. OpenAI SDK에서 이 주소를 `base_url`(Python) 또는 `baseURL`(JavaScript)로, 라우터 키를 `api_key` 또는 `apiKey`로 설정한다. 두 엔드포인트 모두 `Authorization: Bearer` 인증을 요구한다.
+
+## 무료 모델 등록
+
+1. 공급자의 공식 문서에서 모델의 텍스트 채팅 지원, 무료 한도, 리셋 시각, 데이터 처리 조건을 확인한다. 공급자 계정에서 유료 전환이 차단된 것을 직접 확인한 뒤에만 `enabled`와 `no_paid_overflow`를 켠다. PARA는 계정의 결제 상태를 조회할 수 없다.
+2. 모델의 `free_verified`, 근거 URL `evidence`, UTC 확인일 `verified_at`, `data_use`를 기록한다. 확인일 포함 30일 동안 라우팅에 사용할 수 있다. `unknown`과 `may_train` 모델에는 명시적인 `allow_data_use`가 필요하다. OpenRouter는 `:free` 모델만 요청하고 입력·출력 가격 상한을 0으로 지정한다. [Groq](https://console.groq.com/docs/api-reference) · [OpenRouter](https://openrouter.ai/blog/tutorials/how-to-get-the-lowest-cost-llm-inference-on-openrouter/) · [Gemini](https://aistudio.google.com/docs/openai)
+3. 같은 할당량을 소비하는 공급자·모델에 동일한 `group`과 충분한 여유를 둔 양수 `rpm`, `rpd`, `tpm`을 설정한다. 공급자 키는 설정이 참조하는 환경변수에 주입한다.
+
+## API와 한도
+
+- `GET /v1/models`는 호출 가능한 모델을 나열한다. `POST /v1/chat/completions`의 `free/auto`는 설정의 선언 순서로 시도하고, `groq/<모델 ID>` 같은 고정 ID는 해당 모델에만 요청한다. 소진된 후보만 있으면 429, 사용 가능한 경로가 없으면 503이다. 업스트림 401/403을 받은 키는 프로세스를 재시작할 때까지 비활성화한다.
+- 텍스트 메시지의 역할은 `system`, `user`, `assistant`다. 문자열과 `text` 콘텐츠 배열을 지원하며, 배열의 텍스트는 순서대로 이어 붙인다. `stream`, `stream_options.include_usage`, `n=1`, `temperature`, `top_p`, 그리고 `max_tokens` 또는 `max_completion_tokens` 중 하나를 지원한다. 기본 출력 상한은 512토큰이며 설정 범위는 1~4096이다. 본문 한도는 1 MiB다. 도구, 이미지, 음성 및 다른 파라미터는 4xx로 거절한다.
+- 실제 선택된 공개 모델 ID는 일반 응답과 SSE의 `X-Para-Route` 헤더에서 확인할 수 있다. SSE는 `data: [DONE]`으로 완료된다. 전송 도중 끊기면 `event: error`로 끝나고 경로는 바뀌지 않는다.
+- 라우팅은 최대 60초, 공급자 호출은 최대 25초다. 총 세 번까지 호출하며 일시 오류에는 같은 모델을 최대 한 번 재시도한다. `Retry-After`를 공유 그룹에 적용한다. 헤더가 없는 429에는 30초를 적용한다.
+- RPM과 TPM은 예약 시각 기준 최근 60초, RPD는 UTC 자정부터 계산한다. SQLite가 예약, 사용량, 쿨다운을 재시작 후 복원한다. 요청마다 텍스트의 UTF-8 바이트 수, 메시지 형식 여유분, 최대 출력 토큰을 합산해 예약한 뒤 공급자의 총 사용량으로 정산한다. 사용량이 없으면 예약분을 유지한다. 이 추정은 공급자 토크나이저와 다를 수 있고, 외부 클라이언트의 사용량이나 UTC와 다른 공급자 리셋 시각은 반영하지 않는다.
+- 로그에는 설정에서 검증한 경로, 시도 결과, 지연, 토큰 수를 기록한다. 키, 프롬프트, 응답, 공급자 오류 본문은 저장하지 않는다.
+
+## 검증
+
+```sh
+go test -count=1 ./...
+go vet ./...
+go build ./...
+```
+
+공식 SDK 테스트는 루프백의 모의 공급자를 사용한다. Python 또는 JavaScript 환경 하나만 지정해도 실행된다.
+
+```sh
+sdk_dir=$(mktemp -d)
+python3 -m venv "$sdk_dir/python"
+"$sdk_dir/python/bin/python" -m pip install openai==3.73.0
+npm install --prefix "$sdk_dir/node" --no-audit --no-fund openai@6.49.0
+PARA_SDK_PYTHON="$sdk_dir/python/bin/python" PARA_SDK_NODE_DIR="$sdk_dir/node" \
+  go test -count=1 -v ./internal/gateway -run '^TestOfficialSDK$'
+```
+
+수동 확인은 먼저 예제 설정 그대로 `/v1/models`의 빈 목록을 확인한다. 실제 공급자 호출을 승인받고 무료 조건을 확인한 경우에만 공급자를 활성화한 뒤 같은 목록과 일반·SSE 응답을 확인한다.
+
+```sh
+curl -i -H "Authorization: Bearer $PARA_API_KEY" http://127.0.0.1:8080/v1/models
+curl -iN -H "Authorization: Bearer $PARA_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"free/auto","messages":[{"role":"user","content":"안녕"}],"max_tokens":32,"stream":true}' \
+  http://127.0.0.1:8080/v1/chat/completions
+```
+
+일반 응답은 같은 요청에서 `"stream":false`로 확인한다.

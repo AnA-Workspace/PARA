@@ -48,14 +48,15 @@ func (c *Config) Candidates(id string) []Candidate {
 	now := time.Now()
 	var matches []Candidate
 	for _, r := range c.routes {
-		if (id == Auto || id == r.ID()) && r.current(now) {
+		if (id == Auto || id == r.ID()) && r.Verified(now) {
 			matches = append(matches, r)
 		}
 	}
 	return matches
 }
 
-func (r Candidate) current(now time.Time) bool {
+// Verified reports whether the model's free-policy attestation is still current.
+func (r Candidate) Verified(now time.Time) bool {
 	return !now.Before(r.verified) && now.Before(r.verified.AddDate(0, 0, verificationDays))
 }
 
@@ -235,7 +236,7 @@ func (c *Config) addModels(p provider, key string, limits Limits, now time.Time)
 		seen[m.ID] = true
 		date, err := time.Parse(time.DateOnly, m.VerifiedAt)
 		r := Candidate{Provider: p.ID, Model: m.ID, Group: p.Group, Limits: limits, APIKey: key, verified: date}
-		if err != nil || !r.current(now) || !bool(m.FreeVerified) || !official(p.ID, m.Evidence) {
+		if err != nil || !r.Verified(now) || !bool(m.FreeVerified) || !official(p.ID, m.Evidence) {
 			return fmt.Errorf("%s model %d: current free verification required", p.ID, i+1)
 		}
 		switch m.DataUse {

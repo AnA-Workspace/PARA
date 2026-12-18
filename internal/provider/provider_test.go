@@ -41,7 +41,7 @@ func TestChat(t *testing.T) {
 			return response(200, "application/json; charset=utf-8", reply), nil
 		})}
 		got, err := c.Chat(t.Context(), nil, name, "secret", "org/foo:free", []byte(`{"model":"free/auto","temperature":0.2}`))
-		if err != nil || got.Started || string(got.Body) != reply || got.TotalTokens != 9 {
+		if err != nil || !got.Dispatched || got.Started || string(got.Body) != reply || got.TotalTokens != 9 {
 			t.Fatal(name, got, err)
 		}
 	}
@@ -94,8 +94,8 @@ func TestRejectBeforeDispatch(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := c.Chat(ctx, nil, "groq", "key", "m", []byte(`{}`)); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
+	if got, err := c.Chat(ctx, nil, "groq", "key", "m", []byte(`{}`)); !errors.Is(err, context.Canceled) || got.Dispatched {
+		t.Fatal(got, err)
 	}
 }
 
@@ -170,6 +170,12 @@ func TestStream(t *testing.T) {
 	w := &writer{ResponseRecorder: httptest.NewRecorder()}
 	got, err := stream(t, ": heartbeat\n\n"+strings.ReplaceAll(chunk, "\n", "\r\n")+usage+done, w)
 	if err != nil || !got.Started || got.TotalTokens != 7 || w.flushes != 3 || w.Body.String() != chunk+usage+done {
+		t.Fatal(got, err, w.Body)
+	}
+	w = &writer{ResponseRecorder: httptest.NewRecorder()}
+	zeroUsage := strings.Replace(usage, "7", "0", 1)
+	got, err = stream(t, chunk+zeroUsage+done, w)
+	if err != nil || got.TotalTokens != 0 || w.Body.String() != chunk+zeroUsage+done {
 		t.Fatal(got, err, w.Body)
 	}
 	w = &writer{ResponseRecorder: httptest.NewRecorder()}
