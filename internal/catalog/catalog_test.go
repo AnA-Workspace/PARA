@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -126,5 +127,41 @@ func TestExample(t *testing.T) {
 	}
 	if len(c.Models()) != 0 {
 		t.Fatal("example should be disabled")
+	}
+}
+
+func TestOfflineReviewAndCapabilityExpiry(t *testing.T) {
+	text := fixture(t)
+	now := time.Now().UTC()
+	date := now.Format(time.DateOnly)
+	expired := now.AddDate(0, 0, -30).Format(time.DateOnly)
+	text = strings.Replace(text, "verified_at: "+date+"}", "verified_at: "+date+", capabilities: {tools: true, evidence: https://groq.com/docs/features, verified_at: "+expired+"}}", 1)
+	c, err := load(t, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := c.Candidates("groq/a")
+	if len(routes) != 1 || routes[0].Capabilities(now).Tools {
+		t.Fatal("expired feature evidence must leave only text")
+	}
+	if report := c.Revalidate(now); len(report) != 4 || report[0].FeatureEvidence != "renew_expired_evidence" || report[1].Status != "data_consent_required" {
+		t.Fatalf("unexpected review: %+v", report)
+	}
+	text = strings.Replace(text, "verified_at: "+date, "verified_at: "+expired, 1)
+	if _, err := load(t, text); err == nil {
+		t.Fatal("expired free evidence was accepted")
+	}
+	path := filepath.Join(t.TempDir(), "audit.yaml")
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SERVER_KEY", "")
+	report, err := Inspect(path, now)
+	if err != nil || len(report) != 4 || report[0].Status != "free_verification_required" || report[0].FreeEvidence != "renew_expired_evidence" || report[0].FreeExpires.Format(time.DateOnly) != date {
+		t.Fatalf("unexpected offline report: %+v, %v", report, err)
+	}
+	data, err := json.Marshal(report)
+	if err != nil || strings.Contains(string(data), "https:") || strings.Contains(string(data), "secret") {
+		t.Fatal("review contained unsanitized values")
 	}
 }

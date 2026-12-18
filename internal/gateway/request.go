@@ -10,6 +10,9 @@ import (
 	"net/http"
 	"strings"
 	"unicode/utf8"
+
+	"para/internal/catalog"
+	"para/internal/provider"
 )
 
 const (
@@ -24,10 +27,11 @@ type message struct {
 }
 
 type chatRequest struct {
-	model    string
-	fields   map[string]any
-	output   int
-	estimate int
+	model                   string
+	fields                  map[string]any
+	output                  int
+	estimate                int
+	tools, jsonMode, stream bool
 }
 
 func readChat(w http.ResponseWriter, r *http.Request) (chatRequest, int) {
@@ -60,16 +64,30 @@ func parseChat(raw []byte) (chatRequest, bool) {
 	if !value(fields["messages"], &inputs) || len(inputs) == 0 {
 		return req, false
 	}
-	messages := make([]message, 0, len(inputs))
+	messages := make([]any, 0, len(inputs))
+	pending := make(map[string]bool)
 	req.estimate = 32
 	for _, input := range inputs {
 		m, ok := parseMessage(input)
 		if !ok {
+			fields, valid := object(input)
+			if !valid || !toolHistory(fields, pending) {
+				return req, false
+			}
+			req.tools = true
+			req.estimate += len(input) + 16
+			messages = append(messages, input)
+			continue
+		}
+		if len(pending) != 0 {
 			return req, false
 		}
 		messages = append(messages, m)
 		// One token per UTF-8 byte plus overhead for provider chat templates.
 		req.estimate += len(m.Content) + 16
+	}
+	if len(pending) != 0 {
+		return req, false
 	}
 	req.fields = map[string]any{"messages": messages}
 	var stream bool
@@ -79,9 +97,35 @@ func parseChat(raw []byte) (chatRequest, bool) {
 		}
 		req.fields["stream"] = stream
 	}
+	req.stream = stream
+	var names map[string]bool
+	if raw, exists := fields["tools"]; exists {
+		var valid bool
+		names, valid = tools(raw)
+		if !valid {
+			return req, false
+		}
+	}
 	for field, raw := range fields {
 		switch field {
 		case "model", "messages", "stream":
+		case "tools":
+			req.tools = true
+			req.estimate += len(raw)
+			req.fields[field] = raw
+		case "tool_choice":
+			if !toolChoice(raw, names) {
+				return req, false
+			}
+			req.estimate += len(raw)
+			req.fields[field] = raw
+		case "response_format":
+			format, ok := object(raw)
+			if !ok || len(format) != 1 || !isString(format["type"], "json_object") {
+				return req, false
+			}
+			req.jsonMode = true
+			req.fields[field] = raw
 		case "stream_options":
 			options, ok := object(raw)
 			var usage bool
@@ -113,6 +157,10 @@ func parseChat(raw []byte) (chatRequest, bool) {
 		default:
 			return req, false
 		}
+	}
+	// Each feature is separately attested, so do not assume the combination is supported.
+	if req.tools && req.jsonMode {
+		return req, false
 	}
 	if req.output == 0 {
 		req.output = defaultOutput
@@ -182,20 +230,14 @@ func object(raw []byte) (map[string]json.RawMessage, bool) {
 	return fields, err == io.EOF
 }
 
-func (r chatRequest) payload(provider string) []byte {
+func (r chatRequest) supported(c catalog.Capabilities) bool {
+	return (!r.tools || c.Tools && (!r.stream || c.ToolsStream)) &&
+		(!r.jsonMode || c.JSONMode && (!r.stream || c.JSONModeStream))
+}
+
+func (r chatRequest) payload(id string) []byte {
 	fields := maps.Clone(r.fields)
-	switch provider {
-	case "groq":
-		fields["max_completion_tokens"] = r.output
-	case "openrouter":
-		fields["provider"] = map[string]any{
-			"require_parameters": true,
-			"max_price":          map[string]int{"prompt": 0, "completion": 0},
-		}
-		fields["max_tokens"] = r.output
-	case "gemini":
-		fields["max_tokens"] = r.output
-	}
+	provider.Prepare(id, fields, r.output)
 	// Values are strings, booleans, bounded numbers, or containers of these types.
 	body, _ := json.Marshal(fields)
 	return body

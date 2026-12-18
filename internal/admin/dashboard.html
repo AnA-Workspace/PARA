@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PARA 관리</title>
+  <style>{{.CSS}}</style>
+</head>
+<body>
+<main>
+  <header>
+    {{if .Logo}}<img src="{{.Logo}}" alt="" width="28" height="28">{{end}}
+    <h1>PARA 관리</h1>
+  </header>
+  <section aria-labelledby="requests">
+    <h2 id="requests">요청 집계</h2>
+    {{with .Counters}}
+    <p>현재 프로세스가 시작된 이후의 누적 건수입니다.</p>
+    <dl>
+      <div><dt>전체 요청</dt><dd>{{.Requests}}</dd></div>
+      <div><dt>성공</dt><dd>{{.Succeeded}}</dd></div>
+      <div><dt>실패</dt><dd>{{.Failed}}</dd></div>
+      <div><dt>공급자 호출 시도</dt><dd>{{.UpstreamAttempts}}</dd></div>
+    </dl>
+    {{else}}<p>요청 집계가 연결되지 않았습니다.</p>{{end}}
+  </section>
+  <section aria-labelledby="providers">
+    <h2 id="providers">공급자</h2>
+    {{if .Providers}}
+    <div class="table" tabindex="0" role="region" aria-labelledby="providers">
+      <table>
+        <thead><tr><th scope="col">공급자</th><th scope="col">준비 상태</th><th scope="col">서킷 상태</th></tr></thead>
+        <tbody>{{range .Providers}}<tr><th scope="row">{{.ID}}</th><td>{{ready .Ready}}</td><td>{{health .Health}}</td></tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<p>표시할 공급자가 없습니다.</p>{{end}}
+  </section>
+  <section aria-labelledby="models">
+    <h2 id="models">모델</h2>
+    {{if .Models}}
+    <div class="table" tabindex="0" role="region" aria-labelledby="models">
+      <table>
+        <thead><tr><th scope="col">모델</th><th scope="col">공급자</th><th scope="col">준비 상태</th></tr></thead>
+        <tbody>{{range .Models}}<tr><th scope="row">{{.ID}}</th><td>{{.ProviderID}}</td><td>{{ready .Ready}}</td></tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<p>표시할 모델이 없습니다.</p>{{end}}
+  </section>
+  <section aria-labelledby="quotas">
+    <h2 id="quotas">할당량</h2>
+    {{if .Quotas}}
+    <p>최근 60초와 오늘(UTC)의 사용량을 표시합니다. 처리 중인 예약도 반영됩니다.</p>
+    <div class="table" tabindex="0" role="region" aria-labelledby="quotas">
+      <table>
+        <thead><tr><th scope="col">공유 그룹</th><th scope="col">분당 요청 / 한도</th><th scope="col">일일 요청 / 한도</th><th scope="col">분당 토큰 / 한도</th><th scope="col">호출 제한 해제</th></tr></thead>
+        <tbody>{{range .Quotas}}<tr><th scope="row">{{.Group}}</th><td>{{.RequestsMinute}} / {{limit .RPM}}</td><td>{{.RequestsDay}} / {{limit .RPD}}</td><td>{{.TokensMinute}} / {{limit .TPM}}</td><td>{{if .CooldownUntil.IsZero}}없음{{else}}{{utc .CooldownUntil}}{{end}}</td></tr>{{end}}</tbody>
+      </table>
+    </div>
+    {{else}}<p>표시할 할당량 그룹이 없습니다.</p>{{end}}
+  </section>
+</main>
+</body>
+</html>

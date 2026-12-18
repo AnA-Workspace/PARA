@@ -1,0 +1,83 @@
+package main
+
+import (
+	"context"
+	"net/http"
+
+	"para/assets"
+	"para/internal/admin"
+	"para/internal/gateway"
+	"para/internal/quota"
+)
+
+func routes(api gateway.Handler, store *quota.Store, adminKey string) http.Handler {
+	operator := admin.New(admin.Options{
+		Key:     adminKey,
+		LogoSVG: []byte(assets.LogoSVG),
+		Source: admin.SnapshotFunc(func(ctx context.Context) (admin.Snapshot, error) {
+			return operatorSnapshot(ctx, api.Snapshot(), store)
+		}),
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/admin", "/admin/", "/metrics", "/healthz":
+			operator.ServeHTTP(w, r)
+		default:
+			api.ServeHTTP(w, r)
+		}
+	})
+}
+
+func operatorSnapshot(ctx context.Context, state gateway.Snapshot, store *quota.Store) (admin.Snapshot, error) {
+	data := admin.Snapshot{Counters: &admin.Counters{
+		Requests: state.Requests, Succeeded: state.Succeeded, Failed: state.Failed,
+	}}
+	providers := make(map[string]int)
+	groups := make(map[string]int)
+	for _, route := range state.Routes {
+		ready := route.Status == "ready"
+		i, exists := providers[route.Provider]
+		if !exists {
+			i = len(data.Providers)
+			providers[route.Provider] = i
+			data.Providers = append(data.Providers, admin.Provider{ID: route.Provider})
+		}
+		p := &data.Providers[i]
+		p.Ready = p.Ready || ready
+		switch route.Circuit {
+		case "open":
+			p.Health = admin.HealthOpen
+		case "half_open":
+			p.Health = admin.HealthHalfOpen
+		case "closed":
+			if route.Attempts > 0 {
+				p.Health = admin.HealthClosed
+			}
+		}
+		data.Counters.UpstreamAttempts += route.Attempts
+		if route.Model != "" {
+			data.Models = append(data.Models, admin.Model{
+				ID: route.Provider + "/" + route.Model, ProviderID: route.Provider, Ready: ready,
+			})
+		}
+		if route.Group == "" {
+			continue
+		}
+		i, exists = groups[route.Group]
+		if !exists {
+			view, err := store.Snapshot(ctx, route.Group, quota.Limits{
+				RPM: route.Limits.RPM, RPD: route.Limits.RPD, TPM: route.Limits.TPM,
+			})
+			if err != nil {
+				return admin.Snapshot{}, err
+			}
+			i = len(data.Quotas)
+			groups[route.Group] = i
+			data.Quotas = append(data.Quotas, admin.Quota{Group: route.Group, Snapshot: view})
+		}
+		if route.CooldownUntil.After(data.Quotas[i].CooldownUntil) {
+			data.Quotas[i].CooldownUntil = route.CooldownUntil
+		}
+	}
+	return data, nil
+}

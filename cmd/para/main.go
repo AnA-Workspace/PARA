@@ -34,6 +34,10 @@ func run(configPath string, logger *slog.Logger) error {
 	if err != nil {
 		return err // The catalog reports sanitized configuration diagnostics.
 	}
+	adminKey := os.Getenv("PARA_ADMIN_KEY")
+	if adminKey != "" && adminKey == cfg.RouterKey {
+		return errors.New("PARA_ADMIN_KEY must differ from the router key")
+	}
 	store, err := quota.Open(cfg.DBPath)
 	if err != nil {
 		return errors.New("cannot open quota database")
@@ -45,7 +49,7 @@ func run(configPath string, logger *slog.Logger) error {
 		return errors.New("cannot listen on configured address")
 	}
 	server := &http.Server{
-		Handler:           gateway.New(cfg, store, logger),
+		Handler:           routes(gateway.New(cfg, store, logger), store, adminKey),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      gateway.RequestTimeout + 15*time.Second,
