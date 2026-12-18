@@ -16,6 +16,8 @@ import (
 )
 
 const (
+	// ConfigVersion is the supported settings schema version. Omission means 1.
+	ConfigVersion = 1
 	// Auto is the public ID for the ordered fallback route.
 	Auto             = "free/auto"
 	verificationDays = 30
@@ -82,6 +84,7 @@ func (c *Config) Models() []string {
 }
 
 type file struct {
+	Version yaml.Node
 	Routing struct{ Strategy string }
 	Server  struct {
 		Listen string
@@ -173,6 +176,12 @@ func loadConfig(path string, now time.Time, audit bool) (*Config, error) {
 	// YAML diagnostics can contain raw input, including misplaced secrets.
 	if dec.Decode(&cfg) != nil || dec.Decode(new(any)) != io.EOF {
 		return nil, errors.New("expected one valid catalog YAML document with known fields")
+	}
+	if cfg.Version.Kind != 0 {
+		var version yamlInt
+		if cfg.Version.Kind != yaml.ScalarNode || cfg.Version.Decode(&version) != nil || int(version) != ConfigVersion {
+			return nil, fmt.Errorf("catalog version must be the integer %d", ConfigVersion)
+		}
 	}
 	s := cfg.Server
 	if s.Listen == "" {
