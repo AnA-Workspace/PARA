@@ -22,11 +22,12 @@ import (
 )
 
 const (
-	RequestTimeout = 60 * time.Second
-	attemptTimeout = 25 * time.Second
-	cleanupTimeout = 2 * time.Second
-	maxAttempts    = 3
-	routeHeader    = "X-Para-Route"
+	RequestTimeout  = 60 * time.Second
+	attemptTimeout  = 25 * time.Second
+	cleanupTimeout  = 2 * time.Second
+	operatorTimeout = 2 * time.Second
+	maxAttempts     = 3
+	routeHeader     = "X-Para-Route"
 )
 
 type gateway struct {
@@ -35,6 +36,7 @@ type gateway struct {
 	client            provider.Client
 	log               *slog.Logger
 	key               [sha256.Size]byte
+	operator          OperatorState
 	nextID            atomic.Uint64
 	succeeded, failed atomic.Uint64
 	mu                sync.RWMutex
@@ -54,14 +56,26 @@ type Handler interface {
 	Snapshot() Snapshot
 }
 
-// New wires a validated catalog and open quota store to fixed provider endpoints.
-func New(config *catalog.Config, store *quota.Store, log *slog.Logger) Handler {
-	return newHandler(config, store, log, provider.Client{})
+// OperatorState supplies managed client authentication and a validated free/auto
+// strategy override. An empty strategy or a read error uses the YAML default.
+type OperatorState interface {
+	Authenticate(ctx context.Context, token string) (bool, error)
+	Strategy(ctx context.Context) (string, error)
 }
 
-func newHandler(config *catalog.Config, store *quota.Store, log *slog.Logger, client provider.Client) Handler {
+// New wires a validated catalog and open quota store to fixed provider endpoints.
+func New(config *catalog.Config, store *quota.Store, log *slog.Logger) Handler {
+	return NewWithOperator(config, store, log, nil)
+}
+
+// NewWithOperator enables managed client keys and runtime free/auto strategy overrides.
+func NewWithOperator(config *catalog.Config, store *quota.Store, log *slog.Logger, state OperatorState) Handler {
+	return newHandler(config, store, log, provider.Client{}, state)
+}
+
+func newHandler(config *catalog.Config, store *quota.Store, log *slog.Logger, client provider.Client, state OperatorState) Handler {
 	g := &gateway{
-		config: config, store: store, client: client, log: log,
+		config: config, store: store, client: client, log: log, operator: state,
 		key: sha256.Sum256([]byte(config.RouterKey)), disabled: make(map[string]bool),
 		localCooldown: make(map[string]time.Time),
 		cooldownDirty: make(map[string]bool),
@@ -81,8 +95,7 @@ func (g *gateway) auth(method string, next http.HandlerFunc) http.HandlerFunc {
 		auth := r.Header.Values("Authorization")
 		if len(auth) == 1 {
 			scheme, token, ok := strings.Cut(auth[0], " ")
-			hash := sha256.Sum256([]byte(token))
-			if ok && strings.EqualFold(scheme, "Bearer") && subtle.ConstantTimeCompare(hash[:], g.key[:]) == 1 {
+			if ok && strings.EqualFold(scheme, "Bearer") && g.validKey(r.Context(), token) {
 				if r.Method != method {
 					w.Header().Set("Allow", method)
 					writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed.", nil)
@@ -95,6 +108,20 @@ func (g *gateway) auth(method string, next http.HandlerFunc) http.HandlerFunc {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeError(w, http.StatusUnauthorized, "invalid_api_key", "A valid router Bearer key is required.", nil)
 	}
+}
+
+func (g *gateway) validKey(ctx context.Context, token string) bool {
+	hash := sha256.Sum256([]byte(token))
+	if subtle.ConstantTimeCompare(hash[:], g.key[:]) == 1 {
+		return true
+	}
+	if g.operator == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, operatorTimeout)
+	defer cancel()
+	valid, err := g.operator.Authenticate(ctx, token)
+	return err == nil && valid
 }
 
 func (g *gateway) models(w http.ResponseWriter, _ *http.Request) {
@@ -187,7 +214,7 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.model == catalog.Auto {
-		g.order(candidates)
+		g.order(candidates, g.strategy(ctx))
 	}
 
 	var summaries []routeSummary
