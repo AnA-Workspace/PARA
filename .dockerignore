@@ -1,0 +1,17 @@
+# 빌드에 필요한 소스와 임베드 자산만 보낸다.
+**
+!Dockerfile
+!go.mod
+!go.sum
+!cmd/
+!cmd/**/
+!cmd/**/*.go
+!internal/
+!internal/**/
+!internal/**/*.go
+!internal/admin/**/*.html
+!internal/admin/**/*.css
+!internal/admin/**/*.svg
+!assets/
+!assets/*.go
+!assets/para-logo.svg
