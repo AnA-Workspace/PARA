@@ -48,3 +48,13 @@ providers:
     group: gemini
     limits: {rpm: 0, rpd: 0, tpm: 0}
     models: []
+
+  # https://aiapi.hoj.kr/developers — 계정의 /api/v1/models에서 free:true인
+  # 채팅 모델과 무료 조건/유료 초과 차단/실제 한도를 확인하기 전에는 켜지 않는다.
+  - id: hoj
+    enabled: false
+    api_key_env: HOJ_API_KEY # HOJ 웹에서 만든 공급자 키. PARA 호출 키와 별개
+    no_paid_overflow: false
+    group: hoj
+    limits: {rpm: 0, rpd: 0, tpm: 0}
+    models: [] # auto는 공식 예시에서 free:false. 무료 모델 ID를 추측하지 않는다.
