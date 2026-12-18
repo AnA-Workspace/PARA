@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -18,8 +20,6 @@ import (
 
 	"para/assets"
 	"para/internal/catalog"
-	"para/internal/gateway"
-	"para/internal/quota"
 )
 
 const (
@@ -75,7 +75,7 @@ providers:
 func TestAdminKeyCannotMatchRouterKey(t *testing.T) {
 	path := testCatalog(t)
 	t.Setenv("PARA_ADMIN_KEY", testAPIKey)
-	err := run(path, slog.New(slog.DiscardHandler))
+	err := run(path, false, slog.New(slog.DiscardHandler))
 	if err == nil || err.Error() != "PARA_ADMIN_KEY must differ from the router key" {
 		t.Fatal("expected startup to reject reused router key")
 	}
@@ -112,12 +112,12 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = original })
 	start := func(key string) (*httptest.Server, func()) {
 		t.Helper()
-		store, err := quota.Open(cfg.DBPath)
+		h, closeStores, err := openHandler(cfg, key, false, slog.New(slog.DiscardHandler))
 		if err != nil {
 			t.Fatal(err)
 		}
-		server := httptest.NewServer(routes(gateway.New(cfg, store, slog.New(slog.DiscardHandler)), store, key))
-		stop := func() { server.Close(); store.Close() }
+		server := httptest.NewServer(h)
+		stop := sync.OnceFunc(func() { server.Close(); closeStores() })
 		t.Cleanup(stop)
 		return server, stop
 	}
@@ -162,6 +162,24 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 	}
 
 	adminAuth := "basic:" + testAdminKey
+	for _, path := range []string{"/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke"} {
+		check("POST", path, "", "", 401)
+		check("POST", path, testAPIKey, "", 401)
+		check("GET", path, adminAuth, "", 405)
+	}
+	check("GET", "/admin/", adminAuth, "", 200, "현재 전략: <code>ordered</code>", "YAML 기본값: <code>ordered</code>")
+	adminPost(t, server, "/admin/strategy", testAdminKey, "https://other.example", "cross-site", "strategy=adaptive", 403)
+	adminPost(t, server, "/admin/strategy", testAdminKey, server.URL, "", "strategy=adaptive", 303)
+	adminPost(t, server, "/admin/strategy", testAdminKey, server.URL, "", "strategy=unknown", 400)
+	adminPost(t, server, "/admin/keys/issue", testAdminKey, server.URL, "", "label="+strings.Repeat("x", 1024), 413)
+	issued := adminPost(t, server, "/admin/keys/issue", testAdminKey, server.URL, "same-origin", "label="+url.QueryEscape("테스트 <SDK>"), 200)
+	match := regexp.MustCompile(`<code id="issued-key">(para_[\w-]+)</code>`).FindStringSubmatch(issued)
+	if match == nil || !strings.Contains(issued, "테스트 &lt;SDK&gt;") {
+		t.Fatal("issuance did not display the credential and escaped label")
+	}
+	managedKey := match[1]
+	check("GET", "/v1/models", managedKey, "", 200, "groq/alpha")
+	check("GET", "/admin/", "basic:"+managedKey, "", 401)
 	chatDone := make(chan error, 1)
 	// The mock holds one chat in flight while the operator endpoints read state.
 	go func() {
@@ -172,7 +190,7 @@ from openai import OpenAI
 with OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0) as client:
     result = client.chat.completions.create(model="free/auto", messages=[{"role":"user","content":sys.argv[3]}], max_tokens=8)
     assert result.choices[0].message.content == "mock completion"
-`, server.URL+"/v1", testAPIKey, testPrompt)
+`, server.URL+"/v1", managedKey, testPrompt)
 			cmd.Env = append(os.Environ(), "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1")
 			chatDone <- cmd.Run()
 			return
@@ -182,7 +200,7 @@ with OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0) as client:
 			chatDone <- err
 			return
 		}
-		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		req.Header.Set("Authorization", "Bearer "+managedKey)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := server.Client().Do(req)
 		if err == nil {
@@ -229,9 +247,22 @@ with OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0) as client:
 	}
 
 	server, _ = start(testAdminKey)
-	check("GET", "/admin/", adminAuth, "", 200, "<td>1 / 1</td>", "<td>5 / 10000</td>")
+	page = check("GET", "/admin/", adminAuth, "", 200, "<td>1 / 1</td>", "<td>5 / 10000</td>",
+		"현재 전략: <code>adaptive</code>", "YAML 기본값: <code>ordered</code>", "테스트 &lt;SDK&gt;")
+	if strings.Contains(page, managedKey) {
+		t.Fatal("dashboard displayed the issued secret on a later request")
+	}
+	check("GET", "/v1/models", managedKey, "", 200, "groq/alpha")
 	check("POST", "/v1/chat/completions", testAPIKey, chatBody, 429)
 	check("GET", "/metrics", adminAuth, "", 200, "para_requests_failed_total 1\n", "para_upstream_attempts_total 0\n")
+	match = regexp.MustCompile(`name="id" value="([a-f0-9]{32})"`).FindStringSubmatch(page)
+	if match == nil {
+		t.Fatal("dashboard did not list the public key ID")
+	}
+	adminPost(t, server, "/admin/keys/revoke", testAdminKey, server.URL, "", "id="+match[1], 303)
+	check("GET", "/v1/models", managedKey, "", 401)
+	check("POST", "/v1/chat/completions", managedKey, chatBody, 401)
+	check("GET", "/v1/models", testAPIKey, "", 200, "groq/alpha")
 	if len(entered) != 0 {
 		t.Fatal("upstream called despite persisted limit")
 	}
@@ -239,4 +270,109 @@ with OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0) as client:
 	check("GET", "/admin/", adminAuth, "", 404)
 	check("GET", "/metrics", adminAuth, "", 404)
 	check("GET", "/healthz", "", "", 200)
+}
+
+func adminPost(t *testing.T, server *httptest.Server, path, key, origin, fetchSite, body string, status int) string {
+	t.Helper()
+	client := *server.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req, err := http.NewRequestWithContext(t.Context(), "POST", server.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key != "" {
+		req.SetBasicAuth("admin", key)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if fetchSite != "" {
+		req.Header.Set("Sec-Fetch-Site", fetchSite)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != status || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST %s: status %d, want %d and no-store", path, resp.StatusCode, status)
+	}
+	if location := resp.Header.Get("Location"); (status == 303 && location != "/admin/") || (status != 303 && location != "") {
+		t.Fatal("unexpected redirect for admin action")
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestLocalAdminRequiresExplicitLoopback(t *testing.T) {
+	for name, listen := range map[string]string{
+		"absent": "", "empty": "  listen: ''", "ipv4-wildcard": "  listen: 0.0.0.0:0",
+		"ipv6-wildcard": "  listen: '[::]:0'", "hostname": "  listen: localhost:0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := testCatalog(t)
+			contents, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated := strings.Replace(string(contents), "  listen: 127.0.0.1:0", listen, 1)
+			if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err = run(path, true, slog.New(slog.DiscardHandler))
+			if err == nil || (!strings.Contains(err.Error(), "explicit loopback") && !strings.Contains(err.Error(), "requires IP:port")) {
+				t.Fatalf("expected listen rejection, got %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(path), "quota.db")); !os.IsNotExist(err) {
+				t.Fatal("invalid local mode must fail before opening databases")
+			}
+		})
+	}
+}
+
+func TestLocalAdminRoutes(t *testing.T) {
+	path := testCatalog(t)
+	cfg, err := catalog.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !explicitLoopback(path, cfg.Listen) {
+		t.Fatal("local mode denied for explicit loopback")
+	}
+	h, closeStores, err := openHandler(cfg, "", true, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStores()
+	server := httptest.NewServer(h)
+	defer server.Close()
+	for _, path := range []string{"/admin/", "/metrics", "/v1/models"} {
+		want := 200
+		if path == "/v1/models" {
+			want = 401
+		}
+		resp, err := server.Client().Get(server.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET %s: status %d, want %d", path, resp.StatusCode, want)
+		}
+	}
+	adminPost(t, server, "/admin/keys/issue", "", "https://other.example", "", "label=local", 403)
+	adminPost(t, server, "/admin/keys/issue", "", strings.Replace(server.URL, "http:", "https:", 1), "", "label=local", 403)
+	adminPost(t, server, "/admin/keys/issue", "", "", "", "label=local", 403)
+	adminPost(t, server, "/admin/strategy", "", "", "same-origin", "strategy=fastest", 303)
+	req := httptest.NewRequest("GET", "http://example.test/admin/", nil)
+	req.Header.Set("X-Forwarded-Host", "127.0.0.1")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 403 {
+		t.Errorf("external Host in local mode: status %d, want 403", w.Code)
+	}
 }

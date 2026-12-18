@@ -1,12 +1,14 @@
 # 관리 엔드포인트 연결
 
 `admin.New(admin.Options{Key: key, Source: source, Health: probe, LogoSVG: logo})`를
-호출하고 반환된 핸들러를 `/admin`, `/admin/`, `/healthz`, `/metrics`에 등록합니다.
+호출하고 반환된 핸들러를 `/admin`, `/admin/` 하위 경로, `/healthz`, `/metrics`에 등록합니다.
 기존 게이트웨이는 나머지 경로를 처리합니다.
 
 - `Key`: 별도 `PARA_ADMIN_KEY` 값입니다. 시작 시 호출자가 게이트웨이 API 키와
-  같지 않은지 확인합니다. 빈 값이면 `/admin`과 `/metrics`는 `404`를 반환합니다.
+  같지 않은지 확인합니다. 빈 값이면 `LocalOnly`가 켜져 있지 않는 한 관리 경로와 `/metrics`는 `404`를 반환합니다.
   Basic Auth 사용자 이름은 `admin`입니다. 로컬 접속 또는 HTTPS를 사용합니다.
+- `LocalOnly`: 호출자가 명시적 루프백 IP에만 바인드하는 경우에만 사용합니다. 프록시로 노출하지 않습니다.
+- `Operator`, `DefaultStrategy`: `operator.Store`와 YAML 기본 전략을 연결하면 대시보드에서 전략 변경과 호출 키 발급·폐기를 할 수 있습니다.
 - `Source`: `admin.SnapshotSource` 또는 `admin.SnapshotFunc`로 구현합니다.
   동시 호출이 가능해야 하며, 카탈로그의 공개 ID와 준비 여부, 공급자 서킷 상태,
   현재 프로세스의 누적 요청 카운터만 전달합니다. 한 모델의 현재 서킷 상태는
@@ -23,5 +25,5 @@
   신뢰할 수 있는 정적 파일에서 읽어 바이트를 전달합니다. 값이 없으면 PARA 텍스트를
   표시합니다.
 
-모든 엔드포인트는 `GET`만 처리합니다. `/metrics`는 Prometheus 텍스트 형식으로
+상태 조회는 `GET`만 처리합니다. `/admin/strategy`, `/admin/keys/issue`, `/admin/keys/revoke`는 같은 출처의 폼 `POST`만 처리합니다. `/metrics`는 Prometheus 텍스트 형식으로
 공급자·모델 수와 요청 카운터를 제공하며, ID는 메트릭 라벨에 사용하지 않습니다.

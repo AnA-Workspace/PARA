@@ -1,4 +1,4 @@
-// Package admin serves PARA's read-only operator endpoints. Its snapshot DTOs
+// Package admin serves PARA's operator endpoints. Its snapshot DTOs
 // contain display data only; callers must not populate them with secrets.
 package admin
 
@@ -10,10 +10,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
+	"para/internal/operator"
 	"para/internal/quota"
 )
 
@@ -76,6 +79,11 @@ func (f SnapshotFunc) Snapshot(ctx context.Context) (Snapshot, error) { return f
 type Options struct {
 	// Key must be distinct from the gateway API key. Empty disables protected endpoints.
 	Key string
+	// LocalOnly skips Basic Auth. The caller must bind only to an explicit loopback IP.
+	LocalOnly bool
+	// Operator enables client key management and the free/auto strategy editor.
+	Operator        *operator.Store
+	DefaultStrategy string
 	// Source supplies the dashboard and metrics; nil is an empty snapshot.
 	Source SnapshotSource
 	// Health optionally checks local service dependencies without calling providers.
@@ -121,12 +129,10 @@ var dashboard = template.Must(template.New("dashboard").Funcs(template.FuncMap{
 	"utc": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05 UTC") },
 }).Parse(dashboardHTML))
 
-// New returns an exact-path handler for GET /admin (also /admin/), /metrics,
-// and /healthz. Mount those paths ahead of the gateway fallback. Only /healthz
-// is public. Basic Auth uses the fixed username "admin" and Options.Key.
+// New returns an exact-path handler for the /admin routes, /metrics, and /healthz.
+// Only /healthz is public by default. Basic Auth uses the username "admin".
 func New(opts Options) http.Handler {
 	keyHash := sha256.Sum256([]byte(opts.Key))
-	enabled := opts.Key != ""
 	userHash := sha256.Sum256([]byte(username))
 	var logo template.URL
 	if len(opts.LogoSVG) != 0 {
@@ -135,8 +141,9 @@ func New(opts Options) http.Handler {
 	// The CSS is a trusted, embedded file. The hash authorizes only this style block.
 	styleHash := sha256.Sum256([]byte(dashboardCSS))
 	csp := "default-src 'none'; style-src 'sha256-" + base64.StdEncoding.EncodeToString(styleHash[:]) +
-		"'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+		"'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 	source, health := opts.Source, opts.Health
+	csrf := http.NewCrossOriginProtection()
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -154,18 +161,32 @@ func New(opts Options) http.Handler {
 				return
 			}
 			fmt.Fprintln(w, "ok")
-		case "/admin", "/admin/", "/metrics":
-			if !enabled {
+		case "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
+			if opts.LocalOnly {
+				if !loopbackHost(r.Host) {
+					http.Error(w, "루프백 주소로 접속하세요.", http.StatusForbidden)
+					return
+				}
+			} else if opts.Key == "" {
 				http.NotFound(w, r)
 				return
+			} else {
+				user, key, ok := r.BasicAuth()
+				gotUser := sha256.Sum256([]byte(user))
+				gotKey := sha256.Sum256([]byte(key))
+				match := subtle.ConstantTimeCompare(gotUser[:], userHash[:]) & subtle.ConstantTimeCompare(gotKey[:], keyHash[:])
+				if !ok || match != 1 {
+					w.Header().Set("WWW-Authenticate", `Basic realm="PARA admin", charset="UTF-8"`)
+					http.Error(w, "인증이 필요합니다.", http.StatusUnauthorized)
+					return
+				}
 			}
-			user, key, ok := r.BasicAuth()
-			gotUser := sha256.Sum256([]byte(user))
-			gotKey := sha256.Sum256([]byte(key))
-			match := subtle.ConstantTimeCompare(gotUser[:], userHash[:]) & subtle.ConstantTimeCompare(gotKey[:], keyHash[:])
-			if !ok || match != 1 {
-				w.Header().Set("WWW-Authenticate", `Basic realm="PARA admin", charset="UTF-8"`)
-				http.Error(w, "인증이 필요합니다.", http.StatusUnauthorized)
+			if r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {
+				if opts.Operator == nil {
+					http.NotFound(w, r)
+					return
+				}
+				writeOperator(w, r, csrf, opts.Operator)
 				return
 			}
 			if !checkGET(w, r) {
@@ -184,21 +205,48 @@ func New(opts Options) http.Handler {
 				writeMetrics(w, data)
 				return
 			}
-			var page strings.Builder
-			if err := dashboard.Execute(&page, struct {
-				Snapshot
-				Logo template.URL
-				CSS  template.CSS
-			}{data, logo, template.CSS(dashboardCSS)}); err != nil {
-				http.Error(w, "관리 화면을 표시할 수 없습니다.", http.StatusInternalServerError)
-				return
+			page := dashboardPage{Snapshot: data, Logo: logo, CSS: template.CSS(dashboardCSS)}
+			if opts.Operator != nil {
+				settings, err := loadControls(r.Context(), opts.Operator, opts.DefaultStrategy)
+				if err != nil {
+					http.Error(w, "관리 설정을 조회할 수 없습니다.", http.StatusServiceUnavailable)
+					return
+				}
+				page.Controls = settings
 			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			fmt.Fprint(w, page.String())
+			render(w, "dashboard", page)
 		default:
 			http.NotFound(w, r)
 		}
 	})
+}
+
+type dashboardPage struct {
+	Snapshot
+	Logo     template.URL
+	CSS      template.CSS
+	Controls *controls
+}
+
+func render(w http.ResponseWriter, name string, data any) {
+	var page strings.Builder
+	if err := dashboard.ExecuteTemplate(&page, name, data); err != nil {
+		http.Error(w, "관리 화면을 표시할 수 없습니다.", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(w, page.String())
+}
+
+// Check the actual HTTP Host in local mode, not proxy-supplied headers.
+func loopbackHost(host string) bool {
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	addr, err := netip.ParseAddr(host)
+	return strings.EqualFold(host, "localhost") || (err == nil && addr.IsLoopback())
 }
 
 func checkGET(w http.ResponseWriter, r *http.Request) bool {

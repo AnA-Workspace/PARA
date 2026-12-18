@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"para/assets"
 	"para/internal/admin"
@@ -10,21 +11,18 @@ import (
 	"para/internal/quota"
 )
 
-func routes(api gateway.Handler, store *quota.Store, adminKey string) http.Handler {
-	operator := admin.New(admin.Options{
-		Key:     adminKey,
-		LogoSVG: []byte(assets.LogoSVG),
-		Source: admin.SnapshotFunc(func(ctx context.Context) (admin.Snapshot, error) {
-			return operatorSnapshot(ctx, api.Snapshot(), store)
-		}),
+func routes(api gateway.Handler, store *quota.Store, opts admin.Options) http.Handler {
+	opts.LogoSVG = []byte(assets.LogoSVG)
+	opts.Source = admin.SnapshotFunc(func(ctx context.Context) (admin.Snapshot, error) {
+		return operatorSnapshot(ctx, api.Snapshot(), store)
 	})
+	operator := admin.New(opts)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/admin", "/admin/", "/metrics", "/healthz":
+		if path := r.URL.Path; path == "/admin" || path == "/metrics" || path == "/healthz" || strings.HasPrefix(path, "/admin/") {
 			operator.ServeHTTP(w, r)
-		default:
-			api.ServeHTTP(w, r)
+			return
 		}
+		api.ServeHTTP(w, r)
 	})
 }
 
