@@ -1,0 +1,36 @@
+name: para
+
+services:
+  para:
+    image: para:local
+    build: .
+    environment:
+      - PARA_API_KEY
+      - PARA_ADMIN_KEY
+      - GROQ_API_KEY
+      - OPENROUTER_API_KEY
+      - GEMINI_API_KEY
+    ports:
+      - "127.0.0.1:${PARA_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: ${PARA_CONFIG_FILE:-./config.yaml}
+        target: /etc/para/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: data
+        target: /var/lib/para
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 80s
+
+volumes:
+  data:
