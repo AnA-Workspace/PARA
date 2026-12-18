@@ -75,7 +75,7 @@ providers:
 func TestAdminKeyCannotMatchRouterKey(t *testing.T) {
 	path := testCatalog(t)
 	t.Setenv("PARA_ADMIN_KEY", testAPIKey)
-	err := run(path, false, slog.New(slog.DiscardHandler))
+	err := run(path, serverOptions{}, slog.New(slog.DiscardHandler))
 	if err == nil || err.Error() != "PARA_ADMIN_KEY must differ from the router key" {
 		t.Fatal("expected startup to reject reused router key")
 	}
@@ -112,7 +112,7 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = original })
 	start := func(key string) (*httptest.Server, func()) {
 		t.Helper()
-		h, closeStores, err := openHandler(cfg, key, false, slog.New(slog.DiscardHandler))
+		h, closeStores, err := openHandler(cfg, key, serverOptions{}, slog.New(slog.DiscardHandler))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -329,7 +329,7 @@ func TestLocalAdminRequiresExplicitLoopback(t *testing.T) {
 			if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
 				t.Fatal(err)
 			}
-			err = run(path, true, slog.New(slog.DiscardHandler))
+			err = run(path, serverOptions{localAdmin: true}, slog.New(slog.DiscardHandler))
 			if err == nil || (!strings.Contains(err.Error(), "explicit loopback") && !strings.Contains(err.Error(), "requires IP:port")) {
 				t.Fatalf("expected listen rejection, got %v", err)
 			}
@@ -349,7 +349,7 @@ func TestLocalAdminRoutes(t *testing.T) {
 	if !explicitLoopback(path, cfg.Listen) {
 		t.Fatal("local mode denied for explicit loopback")
 	}
-	h, closeStores, err := openHandler(cfg, "", true, slog.New(slog.DiscardHandler))
+	h, closeStores, err := openHandler(cfg, "", serverOptions{localAdmin: true}, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
