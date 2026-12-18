@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -88,6 +89,30 @@ func TestRoutes(t *testing.T) {
 	}
 	if !slices.Equal(c.Models(), []string{Auto, "groq/a", "groq/b", "gemini/d"}) {
 		t.Fatal(c.Models())
+	}
+}
+
+func TestConfigVersion(t *testing.T) {
+	text := fixture(t)
+	legacy, err := load(t, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, err := load(t, "version: 1\n"+text)
+	if err != nil || !reflect.DeepEqual(legacy, v1) {
+		t.Fatalf("explicit v1 must behave like an unversioned config, load error: %v", err)
+	}
+	for _, prefix := range []string{"version: 0\n", "version: 2\n", "version: -1\n", "version: '1'\n", "version: 1.0\n", "version: null\n", "version: secret-unexpected\n", "version: 1\nversion: 1\n"} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(prefix+text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("Load: expected a sanitized rejection of %q", prefix)
+		}
+		if _, err := Inspect(path, time.Now()); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("Inspect: expected a sanitized rejection of %q", prefix)
+		}
 	}
 }
 
