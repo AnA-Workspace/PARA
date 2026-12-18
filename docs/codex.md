@@ -1,63 +1,46 @@
-# Codex / ChatGPT 구독 경로
+# Codex CLI에서 ChatGPT 로그인으로 PARA 사용
 
-`internal/codex`는 공식 `codex app-server`의 stdio JSONL 프로토콜 어댑터다.
-현재 서버 라우팅에는 연결하지 않았다. OAuth 토큰을 직접 취급하지 않고,
-로그인과 토큰 갱신은 공식 Codex 런타임이 담당한다.
+PARA의 로컬 Codex 게이트웨이는 Codex CLI가 보낸 ChatGPT 로그인 자격 증명을 OpenAI의 `https://chatgpt.com/backend-api/codex`에 전달한다. 로그인과 토큰 관리는 Codex CLI가 담당한다. 요청에는 로그인한 ChatGPT 플랜의 사용 한도와 워크스페이스 정책이 적용된다. 이 경로는 PARA의 무료 모델 라우팅과 별도로 동작한다. [OpenAI의 ChatGPT 로그인 게이트웨이 안내](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#sign-in-with-chatgpt-through-a-gateway)
 
-확인한 공식 자료 (2026-12-18):
+## PARA 실행
 
-- [Authentication](https://learn.chatgpt.com/docs/auth): ChatGPT 로그인과 API 키의 과금 및 계정 정책은 다르다.
-- [App Server](https://learn.chatgpt.com/docs/app-server): 제품 내 임베딩을 위한 양방향 JSONL 인터페이스와 인증·스레드·턴 이벤트.
-- [Connect to a gateway](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway): Codex 클라이언트를 조직 게이트웨이에 연결하는 설정. 게이트웨이 OAuth와 ChatGPT 로그인은 별개다.
+Codex CLI와 같은 컴퓨터에서 PARA를 직접 실행한다. 사용할 로컬 설정 파일의 기존 `server` 항목에 `listen: 127.0.0.1:8080`을 명시한다. IPv6에서는 `listen: '[::1]:8080'`을 사용할 수 있다. 로컬 리스너를 프록시, 터널 또는 포트 전달로 외부에 노출하지 않는다.
 
-구독을 무료 공급자로 등록하면 안 된다. 기존 free/auto 선택, 무료 근거 검사,
-quota 예약에 섞지 말고 명시적으로 선택하는 별도 구독 경로로 연결한다.
-사용자가 구독 사용과 사용량 제한에 동의한 요청만 `AllowSubscription: true`로 전달한다.
-자동 fallback이나 자동 재시도는 하지 않는다. 출력 후 오류는 이미 전달된 응답으로 처리한다.
-
-## 통합 계약
-
-```go
-text, err := codex.Run(ctx, dedicatedConnection, codex.Request{
-    AllowSubscription: true, // 별도 경로에서 받은 명시적 동의
-    Model: selectedModel,    // 운영자가 model/list에서 확인한 실제 모델
-    Text: prompt,
-    CWD: isolatedEmptyDir,
-}, emitDelta) // 수집만 하려면 nil
+```sh
+./bin/para -config config.yaml -codex-gateway
 ```
 
-- `dedicatedConnection`은 요청 하나의 공식 app-server stdio 연결이다. 한 번만 사용한다.
-  `io.ReadWriteCloser.Close`는 읽기/쓰기를 해제하고 해당 런타임의 작업을 종료해야 한다.
-  파이프만 닫는 구현은 부족하다. 호출자가 자식 프로세스 종료와 Wait/reap을 감독한다.
-- 공식 런타임을 운영자가 별도로 설치하고 버전을 고정한다. 해당 버전에서
-  `codex app-server generate-json-schema --out <directory>`로 계약을 검증한다.
-  이 변경은 런타임 설치나 버전 호환성을 실환경에서 검증하지 않았다.
-- 전용 격리 환경에서 운영자가 직접 `codex login`을 완료한 뒤
-  `codex app-server`를 stdio 모드로 실행한다. 이 작업 중에는 로그인하지 않았다.
-  토큰·인증 캐시를 PARA에 복사하거나 관리 API에 입력하지 않는다.
-- `initialize` → `initialized` → `account/read` → `thread/start` → `turn/start` 순서다.
-  활성 OpenAI 인증이 있는 `chatgpt` 계정만 허용한다. API 키·미로그인은 거절한다.
-- OpenAI 공급자, ephemeral 스레드, read-only sandbox, approvalPolicy=never를 지정한다.
-  이것만으로 도구 실행 전체가 금지되지는 않는다. 런타임을 빈 작업 디렉터리와
-  별도 OS 사용자/컨테이너에서 실행하고, 사용자 파일·호스트 소켓·공유 작업공간을
-  마운트하지 않는다. 런타임 설정의 MCP·플러그인·훅·도구도 운영자가 제한해야 한다.
-  공개/불특정 사용자용 실행 경로로 노출하지 않는다.
-- 텍스트 입력과 agentMessage 텍스트 델타만 지원한다. 임의 OpenAI chat JSON,
-  도구 호출, 이미지, logprobs, token usage 집계는 지원하지 않는다.
-  통합 계층은 지원하지 않는 입력을 명확히 거절해야 하며 조용히 버리지 않는다.
-- `emitDelta`는 동기 콜백이다. 취소를 따르고 무기한 블록하지 않아야 한다.
-  callback의 오류는 그대로 반환한다. HTTP/SSE 프레이밍은 통합 계층 책임이다.
-- 서버의 승인·도구·토큰 갱신 요청은 `ErrInteraction`으로 종료한다.
-  외부 토큰 공급 방식과 비공개 OAuth client ID/backend 호출은 구현하지 않는다.
-- 한 메시지는 4 MiB, 총 읽기는 32 MiB, 입력 텍스트는 1 MiB로 제한한다.
-  오류에는 런타임 원문이나 계정 이메일을 포함하지 않는다.
+`-codex-gateway`는 기본값이 꺼짐이다. 켠 상태에서 `server.listen`이 생략되었거나 루프백 IP와 포트로 명시되지 않았으면 시작 시 오류가 발생한다.
 
-## 검증과 남은 연결
+## Codex CLI 설정
 
-`go test ./internal/codex`는 mock JSONL로 인증, 요청 순서, 보호 설정,
-수집/스트리밍, 응답 전 이벤트, 실패 턴, 잘못된 ID, 승인 요청, 크기 제한,
-전송 종료, downstream 오류와 취소를 검증한다. 실제 공급자 호출은 없다.
+관리 화면에서 발급한 PARA 호출 키 또는 기존 라우터 키를 Codex CLI를 실행하는 프로세스의 `CODEX_PARA_KEY`에 설정한다. `PARA_ADMIN_KEY`는 사용할 수 없다. 셸로 직접 실행한다면 다음 명령이 키를 화면에 표시하지 않고 읽는다.
 
-lead의 후속 통합에는 전용 프로세스 감독자, 별도 명시적 route/설정,
-인증 및 사용자별 접근 제한, 지원 입력 검증, HTTP 응답 변환이 필요하다.
-기존 provider/catalog/gateway/cmd는 이 변경에서 수정하지 않았다.
+```sh
+read -rs CODEX_PARA_KEY
+export CODEX_PARA_KEY
+```
+
+Codex CLI의 `config.toml`에 아래 설정을 병합한다. `model`에는 로그인할 워크스페이스에서 사용 가능하고 설치한 Codex 버전에 모델 정보가 포함된 모델 ID를 지정한다. 별도 모델 정보가 필요한 경우 공식 문서의 `model_catalog_json` 설정을 참고한다. `model`, `model_provider`, `web_search`는 TOML의 최상위 항목이다. [OpenAI의 모델 카탈로그 설정](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#configure-your-model-catalog)
+
+```toml
+model = "gpt-6-sol" # 워크스페이스와 Codex 버전에서 지원하는 모델 ID로 변경
+model_provider = "para-codex"
+web_search = "disabled"
+
+[model_providers.para-codex]
+name = "PARA Codex"
+base_url = "http://127.0.0.1:8080/codex"
+wire_api = "responses"
+requires_openai_auth = true
+supports_websockets = false
+env_http_headers = { "X-PARA-Key" = "CODEX_PARA_KEY" }
+```
+
+Codex CLI에서 ChatGPT 계정으로 로그인한다. 이 공급자 설정에서 `env_key`, `experimental_bearer_token`, `auth`를 비워 두고 Codex CLI가 `Authorization`에 ChatGPT Bearer를 넣도록 한다. PARA 키는 별도 `X-PARA-Key` 헤더에 담긴다. [OpenAI의 커스텀 인증 헤더 설정](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#use-a-custom-authentication-header) · [Codex 설정 레퍼런스](https://learn.chatgpt.com/docs/config-file/config-reference)
+
+## 지원 범위
+
+- `GET /codex/models`는 Codex 모델 카탈로그와 `client_version`을 전달한다. `POST /codex/responses`는 도구 호출과 결과를 포함한 HTTP 요청 본문을 전달하고 SSE 이벤트를 도착하는 대로 전송한다. 두 경로 모두 PARA 키와 ChatGPT Bearer가 필요하다.
+- PARA는 POST 본문을 최대 8 MiB까지 받고 요청에 최대 5분을 허용한다. 업스트림 응답 헤더 대기 한도는 1분이다. 업스트림이 리디렉션을 반환하면 상태와 본문을 전달하며 `Location` 헤더는 제거한다.
+- 이 초기 구현의 검증 범위는 모의 업스트림을 사용한 모델 목록과 HTTP Responses 및 SSE다. 실제 Codex CLI 버전과 워크스페이스 조합은 별도 확인이 필요하다. 지원 범위는 위 두 경로에 한정되며, 웹소켓과 음성 등 별도 경로를 사용하는 기능은 제외된다. [OpenAI의 게이트웨이 연결 범위](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#add-routing-headers-optional)

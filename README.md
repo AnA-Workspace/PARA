@@ -19,6 +19,8 @@ CGO_ENABLED=0 go build -o bin/para ./cmd/para
 
 컨테이너 실행은 [Docker 배포 가이드](docs/docker.md)를 따른다. Compose는 기본적으로 호스트의 `127.0.0.1:8080`만 열고 SQLite 파일을 이름 있는 볼륨에 보존한다.
 
+Codex CLI를 ChatGPT 로그인으로 연결하려면 [로컬 Codex 게이트웨이 설정](docs/codex.md)을 참고한다.
+
 ## 운영 상태와 관리 화면
 
 - `GET /healthz`는 인증 없이 `ok`를 반환하는 프로세스 생존 확인이다. 공급자의 가용성이나 무료 조건은 확인하지 않는다. Docker의 상태 검사도 이 경로를 사용한다.

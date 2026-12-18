@@ -11,13 +11,17 @@ import (
 	"para/internal/quota"
 )
 
-func routes(api gateway.Handler, store *quota.Store, opts admin.Options) http.Handler {
+func routes(api gateway.Handler, store *quota.Store, opts admin.Options, codexAPI http.Handler) http.Handler {
 	opts.LogoSVG = []byte(assets.LogoSVG)
 	opts.Source = admin.SnapshotFunc(func(ctx context.Context) (admin.Snapshot, error) {
 		return operatorSnapshot(ctx, api.Snapshot(), store)
 	})
 	operator := admin.New(opts)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if codexAPI != nil && strings.HasPrefix(r.URL.Path, "/codex/") {
+			codexAPI.ServeHTTP(w, r)
+			return
+		}
 		if path := r.URL.Path; path == "/admin" || path == "/metrics" || path == "/healthz" || strings.HasPrefix(path, "/admin/") {
 			operator.ServeHTTP(w, r)
 			return

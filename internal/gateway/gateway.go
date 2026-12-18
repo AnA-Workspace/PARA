@@ -54,6 +54,7 @@ type gateway struct {
 type Handler interface {
 	http.Handler
 	Snapshot() Snapshot
+	ValidClientKey(context.Context, string) bool
 }
 
 // OperatorState supplies managed client authentication and a validated free/auto
@@ -95,7 +96,7 @@ func (g *gateway) auth(method string, next http.HandlerFunc) http.HandlerFunc {
 		auth := r.Header.Values("Authorization")
 		if len(auth) == 1 {
 			scheme, token, ok := strings.Cut(auth[0], " ")
-			if ok && strings.EqualFold(scheme, "Bearer") && g.validKey(r.Context(), token) {
+			if ok && strings.EqualFold(scheme, "Bearer") && g.ValidClientKey(r.Context(), token) {
 				if r.Method != method {
 					w.Header().Set("Allow", method)
 					writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed.", nil)
@@ -110,7 +111,8 @@ func (g *gateway) auth(method string, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (g *gateway) validKey(ctx context.Context, token string) bool {
+// ValidClientKey checks the legacy router key and active managed keys.
+func (g *gateway) ValidClientKey(ctx context.Context, token string) bool {
 	hash := sha256.Sum256([]byte(token))
 	if subtle.ConstantTimeCompare(hash[:], g.key[:]) == 1 {
 		return true
