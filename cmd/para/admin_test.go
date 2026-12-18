@@ -172,8 +172,14 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 	adminPost(t, server, "/admin/strategy", testAdminKey, server.URL, "", "strategy=adaptive", 303)
 	adminPost(t, server, "/admin/strategy", testAdminKey, server.URL, "", "strategy=unknown", 400)
 	adminPost(t, server, "/admin/keys/issue", testAdminKey, server.URL, "", "label="+strings.Repeat("x", 1024), 413)
-	issued := adminPost(t, server, "/admin/keys/issue", testAdminKey, server.URL, "same-origin", "label="+url.QueryEscape("테스트 <SDK>"), 200)
-	match := regexp.MustCompile(`<code id="issued-key">(para_[\w-]+)</code>`).FindStringSubmatch(issued)
+	// Public HTTP Chromium sends Origin without Fetch Metadata. Null/missing
+	// origins must still fail rather than weakening CSRF validation.
+	for _, origin := range []string{"null", "", "http://foreign.example", server.URL + ".evil"} {
+		adminPost(t, server, "/admin/keys/issue", testAdminKey, origin, "", "label=blocked", 403)
+	}
+	adminPost(t, server, "/admin/keys/issue", testAdminKey, server.URL, "", "label="+url.QueryEscape(strings.Repeat("한", 43)), 400)
+	issued := adminPost(t, server, "/admin/keys/issue", testAdminKey, server.URL, "", "label="+url.QueryEscape("테스트 <SDK>"), 200)
+	match := regexp.MustCompile(`<textarea id="issued-key"[^>]*>(para_[\w-]+)</textarea>`).FindStringSubmatch(issued)
 	if match == nil || !strings.Contains(issued, "테스트 &lt;SDK&gt;") {
 		t.Fatal("issuance did not display the credential and escaped label")
 	}
