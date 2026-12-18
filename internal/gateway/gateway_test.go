@@ -80,6 +80,11 @@ func (w logWriter) Write(data []byte) (int, error) {
 
 func newFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWriter, *http.Request, mockCall), edits ...func(string) string) *fixture {
 	t.Helper()
+	return newOperatorFixture(t, routes, reply, nil, edits...)
+}
+
+func newOperatorFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWriter, *http.Request, mockCall), state OperatorState, edits ...func(string) string) *fixture {
+	t.Helper()
 	dir := t.TempDir()
 	f := &fixture{db: filepath.Join(dir, "quota.db")}
 	cfgPath := filepath.Join(dir, "config.yaml")
@@ -157,7 +162,7 @@ func newFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWri
 		local.Header.Set("X-Test-Provider", p)
 		return mock.Client().Transport.RoundTrip(local)
 	})
-	f.handler = newHandler(config, f.store, slog.New(slog.NewJSONHandler(logWriter{f}, nil)), provider.Client{Transport: transport})
+	f.handler = newHandler(config, f.store, slog.New(slog.NewJSONHandler(logWriter{f}, nil)), provider.Client{Transport: transport}, state)
 	server := httptest.NewServer(f.handler)
 	t.Cleanup(server.Close)
 	f.addr, f.client = server.URL, server.Client()
