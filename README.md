@@ -9,12 +9,22 @@ Go 1.25 이상에서 빌드한다. 예제 설정은 모든 공급자를 비활�
 ```sh
 cp config.example.yaml config.yaml
 read -rs PARA_API_KEY
-export PARA_API_KEY
+read -rs PARA_ADMIN_KEY # 관리 기능이 필요 없으면 빈 값
+export PARA_API_KEY PARA_ADMIN_KEY
 CGO_ENABLED=0 go build -o bin/para ./cmd/para
 ./bin/para -config config.yaml
 ```
 
 기본 주소는 `http://127.0.0.1:8080/v1`이다. OpenAI SDK에서 이 주소를 `base_url`(Python) 또는 `baseURL`(JavaScript)로, 라우터 키를 `api_key` 또는 `apiKey`로 설정한다. 두 엔드포인트 모두 `Authorization: Bearer` 인증을 요구한다.
+
+컨테이너 실행은 [Docker 배포 가이드](docs/docker.md)를 따른다. Compose는 기본적으로 호스트의 `127.0.0.1:8080`만 열고 SQLite 파일을 이름 있는 볼륨에 보존한다.
+
+## 운영 상태와 관리 화면
+
+- `GET /healthz`는 인증 없이 `ok`를 반환하는 프로세스 생존 확인이다. 공급자의 가용성이나 무료 조건은 확인하지 않는다. Docker의 상태 검사도 이 경로를 사용한다.
+- `GET /admin/`은 읽기 전용 관리 화면이다. 브라우저에서 `http://127.0.0.1:8080/admin/`을 열고 사용자 이름 `admin`, 비밀번호 `PARA_ADMIN_KEY`로 로그인한다. 공급자·모델의 설정 준비 상태, 서킷 상태, 공유 그룹의 사용량·설정 한도·쿨다운을 확인할 수 있다.
+- `GET /metrics`는 동일한 Basic 인증을 쓰는 Prometheus 텍스트 엔드포인트다. 모델·공급자 수와 인증된 채팅 요청·성공·실패·업스트림 시도 누계를 제공한다. 누계와 서킷 상태는 프로세스 재시작 시 초기화되며, SQLite 사용량과 쿨다운은 유지된다.
+- `PARA_ADMIN_KEY`가 비어 있으면 관리 화면과 메트릭은 비활성화된다. 라우터 키와 같으면 서버가 시작하지 않는다. Basic 인증을 루프백 밖에서 사용하려면 TLS를 적용한다.
 
 ## 무료 모델 등록
 
@@ -22,13 +32,16 @@ CGO_ENABLED=0 go build -o bin/para ./cmd/para
 2. 모델의 `free_verified`, 근거 URL `evidence`, UTC 확인일 `verified_at`, `data_use`를 기록한다. 확인일 포함 30일 동안 라우팅에 사용할 수 있다. `unknown`과 `may_train` 모델에는 명시적인 `allow_data_use`가 필요하다. OpenRouter는 `:free` 모델만 요청하고 입력·출력 가격 상한을 0으로 지정한다. [Groq](https://console.groq.com/docs/api-reference) · [OpenRouter](https://openrouter.ai/blog/tutorials/how-to-get-the-lowest-cost-llm-inference-on-openrouter/) · [Gemini](https://aistudio.google.com/docs/openai)
 3. 같은 할당량을 소비하는 공급자·모델에 동일한 `group`과 충분한 여유를 둔 양수 `rpm`, `rpd`, `tpm`을 설정한다. 공급자 키는 설정이 참조하는 환경변수에 주입한다.
 
+`go run ./internal/catalog/cmd/revalidate -config config.yaml`은 근거 만료일과 카탈로그 상태를 JSON으로 출력한다. `renew_within_seven_days`는 근거를 다시 확인할 시점이다. 명령은 라우터 키를 요구하지 않고, 근거 URL이나 공급자에 접속하지 않는다. 실제 무료 조건은 운영자가 공식 문서에서 확인한다. 새 공급자는 [어댑터 추가 가이드](internal/provider/ADAPTERS.md)를 참고한다.
+
 ## API와 한도
 
-- `GET /v1/models`는 호출 가능한 모델을 나열한다. `POST /v1/chat/completions`의 `free/auto`는 설정의 선언 순서로 시도하고, `groq/<모델 ID>` 같은 고정 ID는 해당 모델에만 요청한다. 소진된 후보만 있으면 429, 사용 가능한 경로가 없으면 503이다. 업스트림 401/403을 받은 키는 프로세스를 재시작할 때까지 비활성화한다.
-- 텍스트 메시지의 역할은 `system`, `user`, `assistant`다. 문자열과 `text` 콘텐츠 배열을 지원하며, 배열의 텍스트는 순서대로 이어 붙인다. `stream`, `stream_options.include_usage`, `n=1`, `temperature`, `top_p`, 그리고 `max_tokens` 또는 `max_completion_tokens` 중 하나를 지원한다. 기본 출력 상한은 512토큰이며 설정 범위는 1~4096이다. 본문 한도는 1 MiB다. 도구, 이미지, 음성 및 다른 파라미터는 4xx로 거절한다.
+- `GET /v1/models`는 등록된 호출 가능 모델과 `para_capabilities`를 나열한다. `POST /v1/chat/completions`의 `free/auto`는 `routing.strategy`에 따라 기본 선언 순서(`ordered`), 관측 성공률 후 지연(`adaptive`), 관측 지연(`fastest`), 또는 모델별 가중치 추첨(`weighted`)을 적용한다. `groq/<모델 ID>` 같은 고정 ID는 해당 모델에만 요청한다. 소진된 후보만 있으면 429, 사용 가능한 경로가 없으면 503이다. 업스트림 401/403을 받은 키는 프로세스를 재시작할 때까지 비활성화한다. 연속된 일시 장애는 공급자 서킷을 열며, 대기 시간 후 한 요청에 한해 복구를 확인한다.
+- 텍스트 메시지의 역할은 `system`, `user`, `assistant`다. 문자열과 `text` 콘텐츠 배열을 지원하며, 배열의 텍스트는 순서대로 이어 붙인다. `stream`, `stream_options.include_usage`, `n=1`, `temperature`, `top_p`, 그리고 `max_tokens` 또는 `max_completion_tokens` 중 하나를 지원한다. 기본 출력 상한은 512토큰이며 설정 범위는 1~4096이다. 본문 한도는 1 MiB다.
+- 함수 도구 호출과 JSON 모드(`response_format.type: json_object`)는 모델의 `capabilities`에 공식 근거와 함께 등록한 기능만 허용한다. 스트리밍은 기능별로 별도 검증이 필요하다. `free/auto`의 기능 표시는 모델별 기능의 합집합이며, 한 요청에 여러 기능을 쓰려면 모든 기능을 충족하는 모델이 있어야 한다. 이미지, 음성, JSON 스키마 모드는 지원하지 않는다.
 - 실제 선택된 공개 모델 ID는 일반 응답과 SSE의 `X-Para-Route` 헤더에서 확인할 수 있다. SSE는 `data: [DONE]`으로 완료된다. 전송 도중 끊기면 `event: error`로 끝나고 경로는 바뀌지 않는다.
 - 라우팅은 최대 60초, 공급자 호출은 최대 25초다. 총 세 번까지 호출하며 일시 오류에는 같은 모델을 최대 한 번 재시도한다. `Retry-After`를 공유 그룹에 적용한다. 헤더가 없는 429에는 30초를 적용한다.
-- RPM과 TPM은 예약 시각 기준 최근 60초, RPD는 UTC 자정부터 계산한다. SQLite가 예약, 사용량, 쿨다운을 재시작 후 복원한다. 요청마다 텍스트의 UTF-8 바이트 수, 메시지 형식 여유분, 최대 출력 토큰을 합산해 예약한 뒤 공급자의 총 사용량으로 정산한다. 사용량이 없으면 예약분을 유지한다. 이 추정은 공급자 토크나이저와 다를 수 있고, 외부 클라이언트의 사용량이나 UTC와 다른 공급자 리셋 시각은 반영하지 않는다.
+- RPM과 TPM은 예약 시각 기준 최근 60초, RPD는 UTC 자정부터 계산한다. SQLite가 예약, 사용량, 쿨다운을 재시작 후 복원한다. 요청마다 입력 크기와 최대 출력 토큰으로 예약한 뒤 공급자의 총 사용량으로 정산한다. 사용량이 없으면 예약분을 유지한다. 로컬 한도는 공급자 토크나이저나 외부 클라이언트 사용량과 차이가 날 수 있다. 해석 가능한 공급자 한도 헤더는 필요한 경우 공유 그룹을 보수적으로 일시 중지하는 데만 사용하며, 설정 한도를 늘리지 않는다.
 - 로그에는 설정에서 검증한 경로, 시도 결과, 지연, 토큰 수를 기록한다. 키, 프롬프트, 응답, 공급자 오류 본문은 저장하지 않는다.
 
 ## 검증
