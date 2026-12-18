@@ -22,14 +22,19 @@ const (
 )
 
 // Client's zero value uses the default HTTP transport.
-type Client struct{ Transport http.RoundTripper }
+type Client struct {
+	Transport http.RoundTripper
+	// ObserveQuota receives parsed headers before any response body is read.
+	ObserveQuota func(QuotaHint)
+}
 
 // Result carries the downstream write state and quota information for one attempt.
 type Result struct {
-	Body        []byte // Validated non-stream response; caller writes it.
-	Started     bool   // Never retry or write a new response if true, even on error.
-	Dispatched  bool   // A transport attempt began; delivery to the provider may be unknown.
-	TotalTokens int    // Zero means unknown: retain the reservation.
+	Body        []byte        // Validated non-stream response; caller writes it.
+	Started     bool          // Never retry or write a new response if true, even on error.
+	Dispatched  bool          // A transport attempt began; delivery to the provider may be unknown.
+	TotalTokens int           // Zero means unknown: retain the reservation.
+	Latency     time.Duration // Time to a validated response or first SSE frame.
 }
 
 // Error never includes upstream diagnostics, request content or credentials.
@@ -53,7 +58,7 @@ func retryAfter(s string) time.Duration {
 	return 0
 }
 
-// Chat takes validated text chat JSON and a catalog-approved upstream model.
+// Chat takes validated chat JSON and a catalog-approved upstream model.
 // The caller controls deadlines via ctx. Only streaming requests write to w.
 // Cancellation and deadline expiry return the corresponding context error.
 func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, model string, body []byte) (Result, error) {
@@ -61,19 +66,12 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	var endpoint string
-	switch name {
-	case "groq":
-		endpoint = "https://api.groq.com/openai/v1/chat/completions"
-	case "openrouter":
-		if !strings.HasSuffix(model, ":free") {
-			return result, &Error{Kind: "invalid_model"}
-		}
-		endpoint = "https://openrouter.ai/api/v1/chat/completions"
-	case "gemini":
-		endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-	default:
+	a, ok := adapters[name]
+	if !ok {
 		return result, &Error{Kind: "invalid_provider"}
+	}
+	if _, ok := ModelBase(name, model); !ok {
+		return result, &Error{Kind: "invalid_model"}
 	}
 	var fields map[string]json.RawMessage
 	var stream bool
@@ -96,7 +94,7 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 	if err != nil {
 		return result, &Error{Kind: "invalid_request"}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return result, &Error{Kind: "invalid_request"}
 	}
@@ -118,6 +116,7 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 		return result, err
 	}
 	result.Dispatched = true
+	start := time.Now()
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -126,6 +125,12 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 		return result, &Error{Kind: "transport"}
 	}
 	defer resp.Body.Close()
+	headerLatency := time.Since(start)
+	if a.quota != nil && c.ObserveQuota != nil {
+		c.ObserveQuota(a.quota(resp.Header.Values))
+	}
+	// Exclude local quota processing from the latency used to rank providers.
+	start = time.Now().Add(-headerLatency)
 	if resp.StatusCode != http.StatusOK {
 		return result, &Error{Kind: "http", Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
 	}
@@ -133,8 +138,9 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 	if typ != want {
 		return result, &Error{Kind: "invalid_response"}
 	}
+	tools := fields["tools"] != nil
 	if stream {
-		err = relay(ctx, w, resp.Body, &result)
+		err = relay(ctx, w, resp.Body, &result, start, tools)
 		if err == nil {
 			return result, nil
 		}
@@ -152,23 +158,35 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
-	if err != nil || len(data) > maxJSON || !result.validate(data, false) {
+	if err != nil || len(data) > maxJSON || !result.validate(data, false, tools, fields["response_format"] != nil) {
 		return result, &Error{Kind: "invalid_response"}
 	}
 	result.Body = data
+	result.Latency = time.Since(start)
 	return result, nil
 }
 
-func (r *Result) validate(data []byte, stream bool) bool {
+func (r *Result) validate(data []byte, stream, tools, jsonMode bool) bool {
 	type usage struct {
 		Total int `json:"total_tokens"`
+	}
+	type content struct {
+		Content *string
+		Calls   []struct {
+			Index    *int
+			ID, Type string
+			Function *struct {
+				Name      string
+				Arguments *string
+			}
+		} `json:"tool_calls"`
 	}
 	var v struct {
 		Error   json.RawMessage
 		Choices []struct {
 			Error   json.RawMessage
-			Message *struct{ Content *string }
-			Delta   *struct{ Content *string }
+			Message *content
+			Delta   *content
 			Finish  string `json:"finish_reason"`
 		}
 		Usage *usage
@@ -181,15 +199,39 @@ func (r *Result) validate(data []byte, stream bool) bool {
 		return false
 	}
 	for _, choice := range v.Choices {
-		if hasError(choice.Error) || choice.Finish == "error" {
+		if hasError(choice.Error) || choice.Finish == "error" || choice.Finish == "function_call" || choice.Finish == "tool_calls" && !tools {
 			return false
 		}
+		message := choice.Message
 		if stream {
 			if choice.Delta == nil && choice.Finish == "" {
 				return false
 			}
-		} else if choice.Message == nil || (choice.Message.Content == nil && choice.Finish != "content_filter") {
+			message = choice.Delta
+		} else if message == nil || (message.Content == nil && len(message.Calls) == 0 && choice.Finish != "content_filter") {
 			return false
+		}
+		if message == nil {
+			continue
+		}
+		if len(message.Calls) > 0 && !tools || !stream && choice.Finish == "tool_calls" && len(message.Calls) == 0 {
+			return false
+		}
+		for _, call := range message.Calls {
+			if stream {
+				if call.Index == nil || *call.Index < 0 || (call.Type != "" && call.Type != "function") {
+					return false
+				}
+			} else if call.ID == "" || call.Type != "function" || call.Function == nil ||
+				call.Function.Name == "" || call.Function.Arguments == nil {
+				return false
+			}
+		}
+		if jsonMode && choice.Finish == "stop" {
+			var payload map[string]json.RawMessage
+			if message.Content == nil || json.Unmarshal([]byte(*message.Content), &payload) != nil || payload == nil {
+				return false
+			}
 		}
 	}
 	for _, u := range []*usage{v.Usage, v.Groq.Usage} {
@@ -204,7 +246,7 @@ func hasError(raw json.RawMessage) bool { return raw != nil && !bytes.Equal(raw,
 
 var errDownstream = &Error{Kind: "downstream"}
 
-func relay(ctx context.Context, w http.ResponseWriter, body io.Reader, result *Result) error {
+func relay(ctx context.Context, w http.ResponseWriter, body io.Reader, result *Result, start time.Time, tools bool) error {
 	scanner := bufio.NewScanner(io.LimitReader(body, maxStream))
 	scanner.Buffer(nil, maxEvent)
 	// A CR ends the line immediately. Ignore a following LF even when it
@@ -248,7 +290,7 @@ func relay(ctx context.Context, w http.ResponseWriter, body io.Reader, result *R
 		}
 		chunk := bytes.TrimSpace(data)
 		done := bytes.Equal(chunk, []byte("[DONE]"))
-		if done && !result.Started || !done && !result.validate(chunk, true) {
+		if done && !result.Started || !done && !result.validate(chunk, true, tools, false) {
 			break
 		}
 		// Compact multiline JSON so every output event has a single data line.
@@ -261,6 +303,7 @@ func relay(ctx context.Context, w http.ResponseWriter, body io.Reader, result *R
 		}
 		frame.WriteString("\n\n")
 		if !result.Started {
+			result.Latency = time.Since(start)
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-store")
 			result.Started = true

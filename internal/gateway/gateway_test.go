@@ -67,6 +67,7 @@ type fixture struct {
 	mu       sync.Mutex
 	log      bytes.Buffer
 	calls    []mockCall
+	handler  Handler
 }
 
 type logWriter struct{ f *fixture }
@@ -77,7 +78,7 @@ func (w logWriter) Write(data []byte) (int, error) {
 	return w.f.log.Write(data)
 }
 
-func newFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWriter, *http.Request, mockCall)) *fixture {
+func newFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWriter, *http.Request, mockCall), edits ...func(string) string) *fixture {
 	t.Helper()
 	dir := t.TempDir()
 	f := &fixture{db: filepath.Join(dir, "quota.db")}
@@ -103,7 +104,11 @@ func newFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWri
 			fmt.Fprintf(&yaml, "      - id: %q\n        free_verified: true\n        evidence: %s\n        verified_at: %q\n        data_use: no_train\n", model, evidence[route.id], time.Now().UTC().Format(time.DateOnly))
 		}
 	}
-	if err := os.WriteFile(cfgPath, []byte(yaml.String()), 0600); err != nil {
+	text := yaml.String()
+	for _, edit := range edits {
+		text = edit(text)
+	}
+	if err := os.WriteFile(cfgPath, []byte(text), 0600); err != nil {
 		t.Fatal(err)
 	}
 	config, err := catalog.Load(cfgPath)
@@ -152,7 +157,8 @@ func newFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWri
 		local.Header.Set("X-Test-Provider", p)
 		return mock.Client().Transport.RoundTrip(local)
 	})
-	server := httptest.NewServer(newHandler(config, f.store, slog.New(slog.NewJSONHandler(logWriter{f}, nil)), provider.Client{Transport: transport}))
+	f.handler = newHandler(config, f.store, slog.New(slog.NewJSONHandler(logWriter{f}, nil)), provider.Client{Transport: transport})
+	server := httptest.NewServer(f.handler)
 	t.Cleanup(server.Close)
 	f.addr, f.client = server.URL, server.Client()
 	f.client.Timeout = 5 * time.Second

@@ -1,4 +1,4 @@
-// Package gateway serves the free, text-only OpenAI-compatible API.
+// Package gateway serves the free OpenAI-compatible chat API.
 package gateway
 
 import (
@@ -8,9 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"math"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,35 +30,49 @@ const (
 )
 
 type gateway struct {
-	config *catalog.Config
-	store  *quota.Store
-	client provider.Client
-	log    *slog.Logger
-	key    [sha256.Size]byte
-	nextID atomic.Uint64
-	mu     sync.RWMutex
+	config            *catalog.Config
+	store             *quota.Store
+	client            provider.Client
+	log               *slog.Logger
+	key               [sha256.Size]byte
+	nextID            atomic.Uint64
+	succeeded, failed atomic.Uint64
+	mu                sync.RWMutex
 	// The catalog has one immutable credential per provider.
 	disabled map[string]bool
 	// Block dispatch immediately and keep blocking if SQLite cannot write it.
 	localCooldown map[string]time.Time
+	cooldownDirty map[string]bool
+	circuits      map[string]breaker
+	observed      map[string]observations
+	mux           *http.ServeMux
+}
+
+// Handler serves the OpenAI API and exposes a separate local state snapshot.
+type Handler interface {
+	http.Handler
+	Snapshot() Snapshot
 }
 
 // New wires a validated catalog and open quota store to fixed provider endpoints.
-func New(config *catalog.Config, store *quota.Store, log *slog.Logger) http.Handler {
+func New(config *catalog.Config, store *quota.Store, log *slog.Logger) Handler {
 	return newHandler(config, store, log, provider.Client{})
 }
 
-func newHandler(config *catalog.Config, store *quota.Store, log *slog.Logger, client provider.Client) http.Handler {
+func newHandler(config *catalog.Config, store *quota.Store, log *slog.Logger, client provider.Client) Handler {
 	g := &gateway{
 		config: config, store: store, client: client, log: log,
 		key: sha256.Sum256([]byte(config.RouterKey)), disabled: make(map[string]bool),
 		localCooldown: make(map[string]time.Time),
+		cooldownDirty: make(map[string]bool),
+		circuits:      make(map[string]breaker), observed: make(map[string]observations), mux: http.NewServeMux(),
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/models", g.auth(http.MethodGet, g.models))
-	mux.HandleFunc("/v1/chat/completions", g.auth(http.MethodPost, g.chat))
-	return mux
+	g.mux.HandleFunc("/v1/models", g.auth(http.MethodGet, g.models))
+	g.mux.HandleFunc("/v1/chat/completions", g.auth(http.MethodPost, g.chat))
+	return g
 }
+
+func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { g.mux.ServeHTTP(w, r) }
 
 func (g *gateway) auth(method string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -85,12 +99,14 @@ func (g *gateway) auth(method string, next http.HandlerFunc) http.HandlerFunc {
 
 func (g *gateway) models(w http.ResponseWriter, _ *http.Request) {
 	type model struct {
-		ID      string `json:"id"`
-		Object  string `json:"object"`
-		Created int    `json:"created"`
-		Owner   string `json:"owned_by"`
+		ID           string               `json:"id"`
+		Object       string               `json:"object"`
+		Created      int                  `json:"created"`
+		Owner        string               `json:"owned_by"`
+		Capabilities catalog.Capabilities `json:"para_capabilities"`
 	}
 	data := []model{}
+	now := time.Now()
 	for _, candidate := range g.config.Candidates(catalog.Auto) {
 		if g.isDisabled(candidate.Provider) {
 			continue
@@ -98,7 +114,13 @@ func (g *gateway) models(w http.ResponseWriter, _ *http.Request) {
 		if len(data) == 0 {
 			data = append(data, model{ID: catalog.Auto, Object: "model", Owner: "para"})
 		}
-		data = append(data, model{ID: candidate.ID(), Object: "model", Owner: candidate.Provider})
+		features := candidate.Capabilities(now)
+		data = append(data, model{ID: candidate.ID(), Object: "model", Owner: candidate.Provider, Capabilities: features})
+		f := &data[0].Capabilities
+		f.Tools = f.Tools || features.Tools
+		f.ToolsStream = f.ToolsStream || features.ToolsStream
+		f.JSONMode = f.JSONMode || features.JSONMode
+		f.JSONModeStream = f.JSONModeStream || features.JSONModeStream
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
@@ -130,6 +152,15 @@ func writeError(w http.ResponseWriter, status int, code, message string, routes 
 }
 
 func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
+	id := g.nextID.Add(1)
+	success := false
+	defer func() {
+		if success {
+			g.succeeded.Add(1)
+		} else {
+			g.failed.Add(1)
+		}
+	}()
 	req, status := readChat(w, r)
 	if status != 0 {
 		switch status {
@@ -138,17 +169,25 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 		case http.StatusRequestEntityTooLarge:
 			writeError(w, status, "request_too_large", "The request exceeds 1 MiB.", nil)
 		default:
-			writeError(w, status, "invalid_chat_request", "Invalid or unsupported text chat parameters.", nil)
+			writeError(w, status, "invalid_chat_request", "Invalid or unsupported chat parameters.", nil)
 		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), RequestTimeout)
 	defer cancel()
-	id := g.nextID.Add(1)
 	candidates := g.config.Candidates(req.model)
 	if req.model != catalog.Auto && len(candidates) == 0 {
 		writeError(w, http.StatusNotFound, "model_not_found", "The requested model is unavailable.", nil)
 		return
+	}
+	now := time.Now()
+	candidates = slices.DeleteFunc(candidates, func(c catalog.Candidate) bool { return !req.supported(c.Capabilities(now)) })
+	if len(candidates) == 0 && (req.tools || req.jsonMode) {
+		writeError(w, http.StatusBadRequest, "unsupported_capability", "요청한 기능과 스트리밍 모드를 지원하는 검증된 경로가 없습니다.", nil)
+		return
+	}
+	if req.model == catalog.Auto {
+		g.order(candidates)
 	}
 
 	var summaries []routeSummary
@@ -175,6 +214,7 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 				attempts++
 			}
 			if state.reason == "" {
+				success = true
 				if !result.Started {
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write(result.Body)
@@ -188,7 +228,7 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 				summaries = append(summaries, routeSummary{c.ID(), state.reason})
 			}
 			if state.requestStatus != 0 {
-				writeError(w, state.requestStatus, "upstream_rejected_request", "The upstream rejected the text chat request.", summaries)
+				writeError(w, state.requestStatus, "upstream_rejected_request", "The upstream rejected the chat request.", summaries)
 				return
 			}
 			if targetAttempt != 0 || !state.retry || attempts >= maxAttempts || !retryWait(ctx) {
@@ -241,8 +281,12 @@ func (g *gateway) blocked(c catalog.Candidate) string {
 	if g.disabled[c.Provider] {
 		return "credential_disabled"
 	}
-	if time.Now().Before(g.localCooldown[c.Group]) {
+	if g.cooldownDirty[c.Group] || time.Now().Before(g.localCooldown[c.Group]) {
 		return "rate_limited"
+	}
+	b := g.circuits[c.Provider]
+	if b.probe || time.Now().Before(b.until) {
+		return "circuit_open"
 	}
 	return ""
 }
@@ -263,12 +307,25 @@ func (g *gateway) attempt(ctx context.Context, w http.ResponseWriter, c catalog.
 
 	start := time.Now()
 	var resultState outcome
+	var t ticket
+	acquired := false
 	if reason := g.blocked(c); reason != "" {
 		resultState.reason = reason
-	} else {
+	} else if !req.supported(c.Capabilities(start)) {
+		resultState.reason = "capability_expired"
+	} else if t, resultState.reason = g.acquire(c, start); resultState.reason == "" {
+		acquired = true
 		w.Header().Set(routeHeader, c.ID())
 		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
-		result, err = g.client.Chat(attemptCtx, w, c.Provider, c.APIKey, c.Model, req.payload(c.Provider))
+		client := g.client
+		client.ObserveQuota = func(hint provider.QuotaHint) {
+			if delay := quotaDelay(c.Limits, hint); delay > 0 {
+				cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+				defer done()
+				g.cooldown(cleanup, c, id, delay)
+			}
+		}
+		result, err = client.Chat(attemptCtx, w, c.Provider, c.APIKey, c.Model, req.payload(c.Provider))
 		cancel()
 		resultState = classify(err)
 	}
@@ -278,33 +335,25 @@ func (g *gateway) attempt(ctx context.Context, w http.ResponseWriter, c catalog.
 	defer cancel()
 	var upstream *provider.Error
 	status := 0
+	retryAfter := time.Duration(0)
 	if errors.As(err, &upstream) {
 		status = upstream.Status
-		retryAfter := upstream.RetryAfter
+		retryAfter = upstream.RetryAfter
 		if status == http.StatusTooManyRequests && retryAfter <= 0 {
 			retryAfter = 30 * time.Second
 		}
-		// SQLite stores absolute deadlines as signed Unix nanoseconds.
-		until := time.Now().Add(retryAfter)
-		if latest := time.Unix(0, math.MaxInt64); until.After(latest) {
-			until = latest
-		}
-		g.mu.Lock()
 		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			g.mu.Lock()
 			g.disabled[c.Provider] = true
+			g.mu.Unlock()
 		}
-		if retryAfter > 0 {
-			if until.After(g.localCooldown[c.Group]) {
-				g.localCooldown[c.Group] = until
-			}
-		}
-		g.mu.Unlock()
-		if retryAfter > 0 {
-			resultState.retry = false
-			if g.store.Cooldown(cleanup, c.Group, until) != nil {
-				g.log.Warn("quota cooldown persistence failed", "request_id", id, "route", c.ID())
-			}
-		}
+	}
+	if retryAfter > 0 {
+		resultState.retry = false
+		g.cooldown(cleanup, c, id, retryAfter)
+	}
+	if acquired {
+		g.finish(c, t, result, resultState)
 	}
 	if result.Dispatched {
 		err = reservation.Settle(cleanup, result.TotalTokens)

@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"go.yaml.in/yaml/v3"
+	adapter "para/internal/provider"
 )
 
 const (
@@ -29,6 +29,9 @@ type Candidate struct {
 	Provider, Model, Group string
 	APIKey                 string `json:"-" yaml:"-"`
 	Limits                 Limits
+	Weight                 int
+	features               Capabilities
+	featuresVerified       time.Time
 	verified               time.Time
 }
 
@@ -39,7 +42,9 @@ func (c Candidate) ID() string { return c.Provider + "/" + c.Model }
 type Config struct {
 	Listen, DBPath string
 	RouterKey      string `json:"-" yaml:"-"`
+	Strategy       string
 	routes         []Candidate
+	review         []Review
 }
 
 // Candidates returns a copy in provider/model declaration order, or at most
@@ -57,7 +62,11 @@ func (c *Config) Candidates(id string) []Candidate {
 
 // Verified reports whether the model's free-policy attestation is still current.
 func (r Candidate) Verified(now time.Time) bool {
-	return !now.Before(r.verified) && now.Before(r.verified.AddDate(0, 0, verificationDays))
+	return current(r.verified, now)
+}
+
+func current(date, now time.Time) bool {
+	return !date.IsZero() && !now.Before(date) && now.Before(date.AddDate(0, 0, verificationDays))
 }
 
 // Models returns public IDs. An empty catalog has no auto route.
@@ -73,7 +82,8 @@ func (c *Config) Models() []string {
 }
 
 type file struct {
-	Server struct {
+	Routing struct{ Strategy string }
+	Server  struct {
 		Listen string
 		DBPath string `yaml:"db_path"`
 		KeyEnv string `yaml:"api_key_env"`
@@ -95,6 +105,15 @@ type provider struct {
 		VerifiedAt   string   `yaml:"verified_at"`
 		DataUse      string   `yaml:"data_use"`
 		AllowDataUse yamlBool `yaml:"allow_data_use"`
+		Weight       yamlInt
+		Capabilities struct {
+			Tools          yamlBool
+			ToolsStream    yamlBool `yaml:"tools_stream"`
+			JSONMode       yamlBool `yaml:"json_mode"`
+			JSONModeStream yamlBool `yaml:"json_mode_stream"`
+			Evidence       string
+			VerifiedAt     string `yaml:"verified_at"`
+		}
 	}
 }
 
@@ -135,27 +154,14 @@ var (
 	qualifiedID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 )
 
-func official(id, raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Path == "" || u.Path == "/" {
-		return false
-	}
-	host := strings.ToLower(u.Host)
-	switch id {
-	case "groq":
-		return host == "console.groq.com" || host == "groq.com"
-	case "gemini":
-		return host == "ai.google.dev" || host == "aistudio.google.com"
-	case "openrouter":
-		return host == "openrouter.ai"
-	}
-	return false
-}
-
 // Load reads one YAML document and resolves its environment variable references.
 // It rejects invalid enabled entries. Missing provider keys and models without
 // data-use consent are omitted from both automatic and pinned routes.
 func Load(path string) (*Config, error) {
+	return loadConfig(path, time.Now(), false)
+}
+
+func loadConfig(path string, now time.Time, audit bool) (*Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, errors.New("cannot open catalog")
@@ -181,20 +187,27 @@ func Load(path string) (*Config, error) {
 	if !envName.MatchString(s.KeyEnv) {
 		return nil, errors.New("invalid server.api_key_env")
 	}
-	c := &Config{Listen: s.Listen, DBPath: s.DBPath, RouterKey: os.Getenv(s.KeyEnv)}
-	if !token.MatchString(c.RouterKey) {
+	c := &Config{Listen: s.Listen, DBPath: s.DBPath, RouterKey: os.Getenv(s.KeyEnv), Strategy: cfg.Routing.Strategy}
+	if !audit && !token.MatchString(c.RouterKey) {
 		return nil, errors.New("missing or invalid router key")
+	}
+	switch c.Strategy {
+	case "":
+		c.Strategy = "ordered"
+	case "ordered", "weighted", "fastest", "adaptive":
+	default:
+		return nil, errors.New("invalid routing.strategy")
 	}
 	seen := map[string]bool{}
 	groups := map[string]Limits{}
 	keys := map[string]bool{c.RouterKey: true}
-	now := time.Now()
 	for i, p := range cfg.Providers {
-		if seen[p.ID] || (p.ID != "groq" && p.ID != "gemini" && p.ID != "openrouter") || !envName.MatchString(p.KeyEnv) {
+		if seen[p.ID] || !adapter.Registered(p.ID) || !envName.MatchString(p.KeyEnv) {
 			return nil, fmt.Errorf("provider %d: invalid or duplicate provider or invalid api_key_env", i+1)
 		}
 		seen[p.ID] = true
 		if !p.Enabled {
+			c.review = append(c.review, Review{Provider: p.ID, Status: "disabled"})
 			continue
 		}
 		if !p.NoPaidOverflow || len(p.Models) == 0 {
@@ -209,46 +222,59 @@ func Load(path string) (*Config, error) {
 		}
 		groups[p.Group] = limits
 		key := os.Getenv(p.KeyEnv)
-		if key != "" {
+		if key != "" && !audit {
 			if !token.MatchString(key) || keys[key] {
 				return nil, fmt.Errorf("%s: invalid or reused key", p.ID)
 			}
 			keys[key] = true
 		}
-		if err := c.addModels(p, key, limits, now); err != nil {
+		if err := c.addModels(p, key, limits, now, audit); err != nil {
 			return nil, err
 		}
 	}
 	return c, nil
 }
 
-func (c *Config) addModels(p provider, key string, limits Limits, now time.Time) error {
+func (c *Config) addModels(p provider, key string, limits Limits, now time.Time, audit bool) error {
 	seen := map[string]bool{}
 	for i, m := range p.Models {
-		valid := name.MatchString(m.ID) || qualifiedID.MatchString(m.ID)
-		if p.ID == "openrouter" {
-			base, ok := strings.CutSuffix(m.ID, ":free")
-			valid = ok && qualifiedID.MatchString(base)
-		}
-		if !valid || seen[m.ID] {
+		base, allowed := adapter.ModelBase(p.ID, m.ID)
+		if !allowed || (!name.MatchString(base) && !qualifiedID.MatchString(base)) || seen[m.ID] {
 			return fmt.Errorf("%s model %d: invalid or duplicate ID", p.ID, i+1)
 		}
 		seen[m.ID] = true
-		date, err := time.Parse(time.DateOnly, m.VerifiedAt)
-		r := Candidate{Provider: p.ID, Model: m.ID, Group: p.Group, Limits: limits, APIKey: key, verified: date}
-		if err != nil || !r.Verified(now) || !bool(m.FreeVerified) || !official(p.ID, m.Evidence) {
-			return fmt.Errorf("%s model %d: current free verification required", p.ID, i+1)
+		date := evidenceDate(p.ID, m.Evidence, m.VerifiedAt, bool(m.FreeVerified))
+		r := Candidate{Provider: p.ID, Model: m.ID, Group: p.Group, Limits: limits, APIKey: key, verified: date, Weight: int(m.Weight)}
+		if r.Weight < 0 || r.Weight > 1000 {
+			return fmt.Errorf("%s model %d: weight must be between 0 and 1000", p.ID, i+1)
 		}
+		if r.Weight == 0 {
+			r.Weight = 1
+		}
+		f := m.Capabilities
+		r.features = Capabilities{bool(f.Tools), bool(f.ToolsStream), bool(f.JSONMode), bool(f.JSONModeStream)}
+		if r.features.ToolsStream && !r.features.Tools || r.features.JSONModeStream && !r.features.JSONMode {
+			return fmt.Errorf("%s model %d: streaming requires the corresponding base capability", p.ID, i+1)
+		}
+		r.featuresVerified = evidenceDate(p.ID, f.Evidence, f.VerifiedAt, r.features != (Capabilities{}))
+		review := Review{Provider: p.ID, Model: m.ID, Group: p.Group, Limits: limits, Status: "ready", freeDate: date, featureDate: r.featuresVerified, features: r.features}
 		switch m.DataUse {
 		case "no_train":
 		case "", "unknown", "may_train":
 			if !m.AllowDataUse {
-				continue
+				review.Status = "data_consent_required"
 			}
 		default:
 			return fmt.Errorf("%s model %d: invalid data_use", p.ID, i+1)
 		}
-		if key != "" {
+		if key == "" && review.Status == "ready" {
+			review.Status = "missing_key"
+		}
+		c.review = append(c.review, review)
+		if !r.Verified(now) && !audit {
+			return fmt.Errorf("%s model %d: current free verification required", p.ID, i+1)
+		}
+		if r.Verified(now) && review.Status == "ready" {
 			c.routes = append(c.routes, r)
 		}
 	}
