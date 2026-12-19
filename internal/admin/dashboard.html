@@ -14,7 +14,7 @@
     <h1>PARA 관리</h1>
   </header>
   <p class="intro">라우팅 설정과 호출 키를 관리하고 공급자 사용 현황을 확인하세요.</p>
-  <nav aria-label="관리 메뉴"><a href="#routing">라우팅</a><a href="#keys">호출 키</a><a href="#requests">요청 집계</a><a href="#providers">공급자</a><a href="#models">모델</a><a href="#quotas">할당량</a></nav>
+  <nav aria-label="관리 메뉴"><a href="#routing">라우팅</a>{{if .Controls}}<a href="#codex">Codex</a>{{if .Controls.HOJ}}<a href="#hoj">HOJ</a>{{end}}<a href="#keys">호출 키</a>{{end}}<a href="#requests">요청 집계</a><a href="#providers">공급자</a><a href="#models">모델</a><a href="#quotas">할당량</a></nav>
   {{with .Controls}}
   <section aria-labelledby="routing">
     <h2 id="routing">라우팅 전략</h2>
@@ -28,15 +28,86 @@
       <button type="submit">저장</button>
     </form>
   </section>
+  {{with .Codex}}
   <section aria-labelledby="codex">
-    <h2 id="codex">Codex · ChatGPT 로그인 라우팅</h2>
+    <h2 id="codex">Codex · ChatGPT 로그인</h2>
+    <p>{{if .Saved}}저장된 설정{{else}}기본 설정{{end}} <strong>{{if .Enabled}}활성화{{else}}비활성화{{end}}</strong> · 현재 라우팅 <strong>{{if .Effective}}사용 가능{{else}}사용 불가{{end}}</strong></p>
+    {{if not .ExplicitLoopback}}<p><code>server.listen</code>에 루프백 IP와 포트를 명시해야 합니다. 현재 리스너 <code>{{.Listen}}</code>에서는 ChatGPT 자격 증명을 전달하지 않습니다.</p>{{end}}
+    {{if .DisabledByFlag}}<p>서버가 <code>-codex-gateway=false</code>로 실행 중입니다. 이 옵션을 제거하고 재시작해야 설정을 적용할 수 있습니다.</p>{{end}}
+    {{if .Endpoint}}<p>클라이언트 엔드포인트 <code>{{.Endpoint}}</code></p>{{end}}
     <form method="post" action="/admin/codex">
-      <label><input type="checkbox" name="enabled" value="true" {{if .CodexEnabled}}checked{{end}}>기본 활성화</label>
+      <label for="codex-enabled">Codex 라우팅</label>
+      <select id="codex-enabled" name="enabled">
+        <option value="true"{{if .Enabled}} selected{{end}}>활성화</option>
+        <option value="false"{{if not .Enabled}} selected{{end}}>비활성화</option>
+      </select>
       <button type="submit">저장</button>
     </form>
-    <p>저장 후 즉시 적용됩니다. 명시적 루프백 리스너에서만 사용할 수 있습니다. 전체 인터페이스 HTTP 서버에서는 사용할 수 없습니다.</p>
-    <p>클라이언트 주소는 루프백 서버 주소의 /codex입니다. PARA 호출 키와 별도로 Codex 클라이언트에서 ChatGPT 로그인이 필요합니다. ChatGPT 자격 증명은 저장하지 않습니다. 서버의 -codex-gateway=false 옵션은 저장 설정보다 우선합니다.</p>
+    <p>사용 조건을 충족하는 서버에서는 저장 즉시 적용됩니다.</p>
+    <details>
+      <summary>Codex CLI 설정</summary>
+      <p>Codex CLI에서 ChatGPT로 로그인하세요. CLI를 실행하는 환경의 <code>CODEX_PARA_KEY</code>에 별도의 PARA 호출 키를 설정하세요. 모델 ID에는 워크스페이스와 Codex 버전에서 지원하는 값을 사용하세요.</p>
+      {{if not .ExplicitLoopback}}<p>예제는 <code>server.listen: 127.0.0.1:8080</code>으로 실행한 로컬 서버용입니다.</p>{{end}}
+      <pre><code>model = "&lt;지원되는 모델 ID&gt;"
+model_provider = "para-codex"
+web_search = "disabled"
+
+[model_providers.para-codex]
+name = "PARA Codex"
+base_url = "{{.ExampleEndpoint}}"
+wire_api = "responses"
+requires_openai_auth = true
+supports_websockets = false
+env_http_headers = { "X-PARA-Key" = "CODEX_PARA_KEY" }</code></pre>
+    </details>
   </section>
+  {{end}}
+  {{with .HOJ}}
+  <section aria-labelledby="hoj">
+    <h2 id="hoj">HOJ · AI Route</h2>
+    <p>{{if .Saved}}저장된 설정{{else}}YAML 기본 설정{{end}} <strong>{{if .Settings.Enabled}}활성화{{else}}비활성화{{end}}</strong> · 현재 카탈로그 <strong>{{if .Routes}}{{.Routes}}개 모델 등록됨{{else}}등록된 모델 없음{{end}}</strong></p>
+    {{if .Pending}}<p role="status">재시작 대기 중입니다. 현재 프로세스는 이전 설정을 사용 중입니다.</p>
+    <p>현재 설정 <strong>{{if .Running.Enabled}}활성화{{else}}비활성화{{end}}</strong>{{if .Running.Enabled}} · RPM {{.Running.Limits.RPM}} / RPD {{.Running.Limits.RPD}} / TPM {{.Running.Limits.TPM}} · 모델 {{range .Running.Models}}<code>{{.ID}}</code> {{end}}{{end}}</p>{{end}}
+    <p><code>{{.KeyEnv}}</code> {{if .KeyPresent}}설정됨{{else}}미설정. 키를 서버 환경에 설정하고 재시작해야 호출할 수 있습니다.{{end}}</p>
+    {{if .NeedsEvidence}}<p>현재 무료 근거가 만료되었거나 유효하지 않은 모델은 라우팅에서 제외됩니다.</p>{{end}}
+    {{if .NeedsConsent}}<p>데이터 이용 동의가 필요한 모델은 라우팅에서 제외됩니다.</p>{{end}}
+    <p>계정의 무료 채팅 모델, 유료 초과 차단, 확인된 한도를 입력하세요. 저장한 설정은 서버를 재시작하면 적용됩니다.</p>
+    <form class="settings-form" method="post" action="/admin/hoj">
+      <label>HOJ 라우팅
+        <select name="enabled">
+          <option value="false"{{if not .Settings.Enabled}} selected{{end}}>비활성화</option>
+          <option value="true"{{if .Settings.Enabled}} selected{{end}}>활성화</option>
+        </select>
+      </label>
+      <label>계정의 유료 초과 차단
+        <select name="no_paid_overflow">
+          <option value="false"{{if not .Settings.NoPaidOverflow}} selected{{end}}>확인 전</option>
+          <option value="true"{{if .Settings.NoPaidOverflow}} selected{{end}}>확인함</option>
+        </select>
+      </label>
+      <label>RPM · 분당 요청<input type="number" name="rpm" min="0" step="1" value="{{if .Settings.Limits.RPM}}{{.Settings.Limits.RPM}}{{end}}"></label>
+      <label>RPD · 일일 요청<input type="number" name="rpd" min="0" step="1" value="{{if .Settings.Limits.RPD}}{{.Settings.Limits.RPD}}{{end}}"></label>
+      <label>TPM · 분당 토큰<input type="number" name="tpm" min="0" step="1" value="{{if .Settings.Limits.TPM}}{{.Settings.Limits.TPM}}{{end}}"></label>
+      <div class="model-editor">
+        <label for="hoj-models">모델과 무료 근거 (YAML 목록)</label>
+        <textarea id="hoj-models" name="models" rows="9" spellcheck="false" autocomplete="off" aria-describedby="hoj-model-help">{{.Settings.ModelsYAML}}</textarea>
+        <p id="hoj-model-help"><code>id</code>에는 정확한 모델 ID를, <code>free_verified</code>에는 무료 확인 여부를, <code>evidence</code>에는 쿼리·프래그먼트가 없는 공식 HTTPS 근거 주소를 입력하세요. <code>verified_at</code>은 실제 확인일(YYYY-MM-DD)입니다. 근거는 30일간 유효합니다.</p>
+        <details>
+          <summary>모델 입력 예제</summary>
+          <pre><code>- id: "&lt;확인한 무료 채팅 모델 ID&gt;"
+  free_verified: true
+  evidence: "https://aiapi.hoj.kr/developers"
+  verified_at: "&lt;실제 확인일 YYYY-MM-DD&gt;"
+  data_use: unknown
+  allow_data_use: false</code></pre>
+          <p>데이터 이용 조건을 확인해 <code>data_use</code>를 <code>no_train</code>, <code>may_train</code>, <code>unknown</code> 중에서 선택하세요. 학습에 이용되거나 조건을 알 수 없으면 동의한 경우에만 <code>allow_data_use: true</code>를 설정하세요.</p>
+        </details>
+      </div>
+      <button type="submit">저장</button>
+    </form>
+    <p><code>GET /v1/models</code>에서 사용 가능한 모델을 확인하세요. 클라이언트에 PARA 호출 키를 설정하고 모델 ID로 <code>hoj/&lt;모델 ID&gt;</code> 또는 <code>free/auto</code>를 사용할 수 있습니다.</p>
+  </section>
+  {{end}}
   <section aria-labelledby="keys">
     <h2 id="keys">PARA 호출 키</h2>
     <p>이 서버의 API를 호출하는 클라이언트용 키입니다. 공급자 API 키나 관리자 로그인 키가 아닙니다. 공급자 인증 정보는 서버 설정에서 관리합니다.</p>

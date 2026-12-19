@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"para/internal/catalog"
 	"para/internal/operator"
 	"para/internal/quota"
 )
@@ -84,6 +85,9 @@ type Options struct {
 	// Operator enables client key management and the free/auto strategy editor.
 	Operator        *operator.Store
 	DefaultStrategy string
+	Catalog         *catalog.Config
+	ValidateHOJ     func(catalog.HOJSettings) error
+	Codex           CodexOptions
 	// Source supplies the dashboard and metrics; nil is an empty snapshot.
 	Source SnapshotSource
 	// Health optionally checks local service dependencies without calling providers.
@@ -163,7 +167,7 @@ func New(opts Options) http.Handler {
 				return
 			}
 			fmt.Fprintln(w, "ok")
-		case "/admin/codex", "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
+		case "/admin/hoj", "/admin/codex", "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
 			if opts.LocalOnly {
 				if !loopbackHost(r.Host) {
 					http.Error(w, "루프백 주소로 접속하세요.", http.StatusForbidden)
@@ -183,12 +187,12 @@ func New(opts Options) http.Handler {
 					return
 				}
 			}
-			if r.URL.Path == "/admin/codex" || r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {
-				if opts.Operator == nil {
+			if r.URL.Path == "/admin/hoj" || r.URL.Path == "/admin/codex" || r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {
+				if opts.Operator == nil || (r.URL.Path == "/admin/hoj" && opts.ValidateHOJ == nil) {
 					http.NotFound(w, r)
 					return
 				}
-				writeOperator(w, r, csrf, opts.Operator)
+				writeOperator(w, r, csrf, opts)
 				return
 			}
 			if !checkGET(w, r) {
@@ -209,7 +213,7 @@ func New(opts Options) http.Handler {
 			}
 			page := dashboardPage{Snapshot: data, Logo: logo, CSS: template.CSS(dashboardCSS)}
 			if opts.Operator != nil {
-				settings, err := loadControls(r.Context(), opts.Operator, opts.DefaultStrategy)
+				settings, err := loadControls(r, opts)
 				if err != nil {
 					http.Error(w, "관리 설정을 조회할 수 없습니다.", http.StatusServiceUnavailable)
 					return

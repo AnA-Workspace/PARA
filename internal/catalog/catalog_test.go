@@ -92,6 +92,45 @@ func TestRoutes(t *testing.T) {
 	}
 }
 
+func TestSavedHOJEvidenceExpiresWithoutPreventingStartup(t *testing.T) {
+	t.Setenv("SERVER_KEY", "secret-server")
+	t.Setenv("HOJ_API_KEY", "secret-hoj")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`server: {db_path: test.db, api_key_env: SERVER_KEY}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := ParseHOJSettings(true, true, Limits{2, 50, 100}, `
+- id: expired-model
+  free_verified: true
+  evidence: https://aiapi.hoj.kr/developers
+  verified_at: '2025-01-01'
+  data_use: no_train
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, _ := time.Parse(time.DateOnly, "2025-01-01")
+	if _, err := file.resolve(&settings, verified, false, true); err != nil {
+		t.Fatalf("verification should be accepted before expiry: %v", err)
+	}
+	expired := verified.AddDate(0, 0, verificationDays)
+	if _, err := file.resolve(&settings, expired, false, true); err == nil {
+		t.Fatal("expired evidence accepted for a new save")
+	}
+	cfg, err := file.resolve(&settings, expired, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	review := cfg.Revalidate(expired)
+	if len(cfg.Models()) != 0 || len(cfg.Candidates(Auto)) != 0 || len(review) != 1 || review[0].Status != "free_verification_required" {
+		t.Fatal("expired model must be visible to administrators but not routed")
+	}
+}
+
 func TestConfigVersion(t *testing.T) {
 	text := fixture(t)
 	legacy, err := load(t, text)

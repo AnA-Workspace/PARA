@@ -1,4 +1,4 @@
-// Package operator stores client credentials and the free/auto routing override.
+// Package operator stores client credentials and routing preferences.
 package operator
 
 import (
@@ -68,7 +68,8 @@ func Open(path string) (*Store, error) {
  created_ns INTEGER NOT NULL, digest BLOB NOT NULL UNIQUE);
  CREATE TABLE IF NOT EXISTS routing_override (
  singleton INTEGER PRIMARY KEY CHECK (singleton=1), strategy TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS codex_preference (singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled INTEGER NOT NULL);`)
+ CREATE TABLE IF NOT EXISTS codex_preference (singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS hoj_override (singleton INTEGER PRIMARY KEY CHECK(singleton=1), settings BLOB NOT NULL);`)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -182,12 +183,17 @@ func (s *Store) SetStrategy(ctx context.Context, strategy string) error {
 
 // CodexEnabled defaults to enabled when no preference has been saved.
 func (s *Store) CodexEnabled(ctx context.Context) (bool, error) {
-	var enabled bool
-	err := s.db.QueryRowContext(ctx, `SELECT enabled FROM codex_preference WHERE singleton=1`).Scan(&enabled)
-	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
-	}
+	enabled, _, err := s.CodexPreference(ctx)
 	return enabled, err
+}
+
+// CodexPreference reports the configured value and whether it was saved.
+func (s *Store) CodexPreference(ctx context.Context) (enabled, saved bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT enabled FROM codex_preference WHERE singleton=1`).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, false, nil
+	}
+	return enabled, err == nil, err
 }
 func (s *Store) SetCodexEnabled(ctx context.Context, enabled bool) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO codex_preference VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET enabled=excluded.enabled`, enabled)

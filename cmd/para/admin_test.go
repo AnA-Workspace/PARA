@@ -82,7 +82,7 @@ func TestAdminKeyCannotMatchRouterKey(t *testing.T) {
 }
 
 func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
-	cfg, err := catalog.Load(testCatalog(t))
+	config, err := catalog.Read(testCatalog(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = original })
 	start := func(key string) (*httptest.Server, func()) {
 		t.Helper()
-		h, closeStores, err := openHandler(cfg, key, serverOptions{}, slog.New(slog.DiscardHandler))
+		h, closeStores, err := openHandler(config, key, serverOptions{disableCodex: true}, slog.New(slog.DiscardHandler))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,7 +152,7 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 			}
 		}
 		if path == "/admin/" || path == "/metrics" {
-			for _, private := range []string{testAPIKey, testAdminKey, testUpstream, testPrompt, cfg.DBPath, "mock completion", "docs/test-only"} {
+			for _, private := range []string{testAPIKey, testAdminKey, testUpstream, testPrompt, config.Server.DBPath, "mock completion", "docs/test-only"} {
 				if strings.Contains(text, private) {
 					t.Errorf("%s contains private data", path)
 				}
@@ -162,7 +162,7 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 	}
 
 	adminAuth := "basic:" + testAdminKey
-	for _, path := range []string{"/admin/codex", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke"} {
+	for _, path := range []string{"/admin/hoj", "/admin/codex", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke"} {
 		check("POST", path, "", "", 401)
 		check("POST", path, testAPIKey, "", 401)
 		check("GET", path, adminAuth, "", 405)
@@ -344,14 +344,14 @@ func TestLocalAdminRequiresExplicitLoopback(t *testing.T) {
 
 func TestLocalAdminRoutes(t *testing.T) {
 	path := testCatalog(t)
-	cfg, err := catalog.Load(path)
+	config, err := catalog.Read(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !explicitLoopback(path, cfg.Listen) {
+	if !config.ExplicitLoopback() {
 		t.Fatal("local mode denied for explicit loopback")
 	}
-	h, closeStores, err := openHandler(cfg, "", serverOptions{localAdmin: true}, slog.New(slog.DiscardHandler))
+	h, closeStores, err := openHandler(config, "", serverOptions{localAdmin: true}, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
