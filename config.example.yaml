@@ -51,6 +51,7 @@ providers:
 
   # https://aiapi.hoj.kr/developers — 계정의 /api/v1/models에서 free:true인
   # 채팅 모델과 무료 조건/유료 초과 차단/실제 한도를 확인하기 전에는 켜지 않는다.
+  # 관리 화면에 저장한 HOJ 설정은 다음 시작부터 이 항목보다 우선한다(api_key_env와 group 제외).
   - id: hoj
     enabled: false
     api_key_env: HOJ_API_KEY # HOJ 웹에서 만든 공급자 키. PARA 호출 키와 별개

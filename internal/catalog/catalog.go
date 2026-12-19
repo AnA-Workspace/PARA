@@ -43,6 +43,9 @@ func (c Candidate) ID() string { return c.Provider + "/" + c.Model }
 // Config is the validated server settings and routing catalog.
 type Config struct {
 	Listen, DBPath string
+	hoj            HOJSettings
+	hojKeyEnv      string
+	hojKeyPresent  bool
 	RouterKey      string `json:"-" yaml:"-"`
 	Strategy       string
 	routes         []Candidate
@@ -83,7 +86,7 @@ func (c *Config) Models() []string {
 	return ids
 }
 
-type file struct {
+type File struct {
 	Version yaml.Node
 	Routing struct{ Strategy string }
 	Server  struct {
@@ -95,29 +98,10 @@ type file struct {
 }
 
 type provider struct {
-	ID             string
-	Enabled        yamlBool
-	KeyEnv         string   `yaml:"api_key_env"`
-	NoPaidOverflow yamlBool `yaml:"no_paid_overflow"`
-	Group          string
-	Limits         struct{ RPM, RPD, TPM yamlInt }
-	Models         []struct {
-		ID           string
-		FreeVerified yamlBool `yaml:"free_verified"`
-		Evidence     string
-		VerifiedAt   string   `yaml:"verified_at"`
-		DataUse      string   `yaml:"data_use"`
-		AllowDataUse yamlBool `yaml:"allow_data_use"`
-		Weight       yamlInt
-		Capabilities struct {
-			Tools          yamlBool
-			ToolsStream    yamlBool `yaml:"tools_stream"`
-			JSONMode       yamlBool `yaml:"json_mode"`
-			JSONModeStream yamlBool `yaml:"json_mode_stream"`
-			Evidence       string
-			VerifiedAt     string `yaml:"verified_at"`
-		}
-	}
+	ID          string
+	KeyEnv      string `yaml:"api_key_env"`
+	Group       string
+	HOJSettings `yaml:",inline"`
 }
 
 // Require explicit booleans and integer limits. yaml.v3 otherwise accepts
@@ -165,6 +149,15 @@ func Load(path string) (*Config, error) {
 }
 
 func loadConfig(path string, now time.Time, audit bool) (*Config, error) {
+	cfg, err := Read(path)
+	if err != nil {
+		return nil, err
+	}
+	return cfg.resolve(nil, now, audit, false)
+}
+
+// Read parses the catalog and validates the database and listener settings.
+func Read(path string) (*File, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, errors.New("cannot open catalog")
@@ -172,7 +165,7 @@ func loadConfig(path string, now time.Time, audit bool) (*Config, error) {
 	defer f.Close()
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
-	var cfg file
+	var cfg File
 	// YAML diagnostics can contain raw input, including misplaced secrets.
 	if dec.Decode(&cfg) != nil || dec.Decode(new(any)) != io.EOF {
 		return nil, errors.New("expected one valid catalog YAML document with known fields")
@@ -183,20 +176,33 @@ func loadConfig(path string, now time.Time, audit bool) (*Config, error) {
 			return nil, fmt.Errorf("catalog version must be the integer %d", ConfigVersion)
 		}
 	}
-	s := cfg.Server
-	if s.Listen == "" {
-		s.Listen = "127.0.0.1:8080"
-	}
-	if _, err := netip.ParseAddrPort(s.Listen); err != nil {
+	if _, err := netip.ParseAddrPort(cfg.Listen()); err != nil {
 		return nil, errors.New("server.listen requires IP:port")
 	}
-	if strings.TrimSpace(s.DBPath) == "" || s.DBPath == ":memory:" || strings.ContainsAny(s.DBPath, "?#\x00") || strings.HasPrefix(s.DBPath, "file:") {
+	if path := cfg.Server.DBPath; strings.TrimSpace(path) == "" || path == ":memory:" || strings.ContainsAny(path, "?#\x00") || strings.HasPrefix(path, "file:") {
 		return nil, errors.New("server.db_path requires a persistent file path")
 	}
+	return &cfg, nil
+}
+
+func (cfg *File) Listen() string {
+	if cfg.Server.Listen == "" {
+		return "127.0.0.1:8080"
+	}
+	return cfg.Server.Listen
+}
+
+func (cfg *File) ExplicitLoopback() bool {
+	addr, err := netip.ParseAddrPort(cfg.Server.Listen)
+	return err == nil && addr.Addr().IsLoopback()
+}
+
+func (cfg *File) resolve(hoj *HOJSettings, now time.Time, audit, strictHOJ bool) (*Config, error) {
+	s := cfg.Server
 	if !envName.MatchString(s.KeyEnv) {
 		return nil, errors.New("invalid server.api_key_env")
 	}
-	c := &Config{Listen: s.Listen, DBPath: s.DBPath, RouterKey: os.Getenv(s.KeyEnv), Strategy: cfg.Routing.Strategy}
+	c := &Config{Listen: cfg.Listen(), DBPath: s.DBPath, RouterKey: os.Getenv(s.KeyEnv), Strategy: cfg.Routing.Strategy}
 	if !audit && !token.MatchString(c.RouterKey) {
 		return nil, errors.New("missing or invalid router key")
 	}
@@ -210,12 +216,27 @@ func loadConfig(path string, now time.Time, audit bool) (*Config, error) {
 	seen := map[string]bool{}
 	groups := map[string]Limits{}
 	keys := map[string]bool{c.RouterKey: true}
-	for i, p := range cfg.Providers {
+	providers := cfg.Providers
+	if hoj != nil {
+		providers = overrideHOJ(providers, *hoj)
+	}
+	c.hojKeyEnv = "HOJ_API_KEY"
+	for i, p := range providers {
 		if seen[p.ID] || !adapter.Registered(p.ID) || !envName.MatchString(p.KeyEnv) {
 			return nil, fmt.Errorf("provider %d: invalid or duplicate provider or invalid api_key_env", i+1)
 		}
 		seen[p.ID] = true
+		if p.ID == "hoj" {
+			c.hoj = p.HOJSettings
+			c.hojKeyEnv = p.KeyEnv
+		}
 		if !p.Enabled {
+			if p.ID == "hoj" && strictHOJ {
+				// Disabled drafts may lack free evidence, but still need valid model fields.
+				if err := new(Config).addModels(p, "", Limits{}, now, true, false); err != nil {
+					return nil, err
+				}
+			}
 			c.review = append(c.review, Review{Provider: p.ID, Status: "disabled"})
 			continue
 		}
@@ -237,14 +258,15 @@ func loadConfig(path string, now time.Time, audit bool) (*Config, error) {
 			}
 			keys[key] = true
 		}
-		if err := c.addModels(p, key, limits, now, audit); err != nil {
+		if err := c.addModels(p, key, limits, now, audit, p.ID == "hoj" && hoj != nil && !strictHOJ); err != nil {
 			return nil, err
 		}
 	}
+	c.hojKeyPresent = strings.TrimSpace(os.Getenv(c.hojKeyEnv)) != ""
 	return c, nil
 }
 
-func (c *Config) addModels(p provider, key string, limits Limits, now time.Time, audit bool) error {
+func (c *Config) addModels(p provider, key string, limits Limits, now time.Time, audit, allowExpired bool) error {
 	seen := map[string]bool{}
 	for i, m := range p.Models {
 		base, allowed := adapter.ModelBase(p.ID, m.ID)
@@ -280,7 +302,7 @@ func (c *Config) addModels(p provider, key string, limits Limits, now time.Time,
 			review.Status = "missing_key"
 		}
 		c.review = append(c.review, review)
-		if !r.Verified(now) && !audit {
+		if !r.Verified(now) && !audit && !(allowExpired && !date.IsZero() && !now.Before(date)) {
 			return fmt.Errorf("%s model %d: current free verification required", p.ID, i+1)
 		}
 		if r.Verified(now) && review.Status == "ready" {

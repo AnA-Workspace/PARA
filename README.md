@@ -24,7 +24,7 @@ Codex CLI를 ChatGPT 로그인으로 연결하려면 [로컬 Codex 게이트웨�
 ## 운영 상태와 관리 화면
 
 - `GET /healthz`는 인증 없이 `ok`를 반환하는 프로세스 생존 확인이다. 공급자의 가용성이나 무료 조건은 확인하지 않는다. Docker의 상태 검사도 이 경로를 사용한다.
-- 브라우저에서 `http://127.0.0.1:8080/admin/`을 열고 사용자 이름 `admin`, 비밀번호 `PARA_ADMIN_KEY`로 로그인한다. 공급자·모델의 상태와 할당량을 확인하고, `free/auto` 라우팅 전략을 변경하거나 API 호출 키를 발급·폐기할 수 있다. 공급자 설정과 무료 조건은 YAML에서 관리한다.
+- 브라우저에서 `http://127.0.0.1:8080/admin/`을 열고 사용자 이름 `admin`, 비밀번호 `PARA_ADMIN_KEY`로 로그인한다. 공급자·모델 상태와 할당량을 확인하고, `free/auto` 전략과 Codex 활성화 여부를 변경하거나 API 호출 키를 발급·폐기할 수 있다. [HOJ 설정](docs/providers.md)도 편집할 수 있으며 서버를 재시작하면 적용된다. 다른 공급자 설정은 YAML에서 관리한다.
 - 발급된 호출 키는 발급 직후 한 번만 볼 수 있다. 관리 화면에는 이름, 공개 ID, 발급 시각만 표시된다. 호출 키와 전략 변경은 `server.db_path`에 `.operator.db`를 붙인 별도 SQLite 파일에 저장되며 재시작 후에도 유지된다. 전략 변경은 `free/auto`에만 적용되며 YAML 기본값보다 우선한다.
 - `GET /metrics`는 동일한 Basic 인증을 쓰는 Prometheus 텍스트 엔드포인트다. 모델·공급자 수와 인증된 채팅 요청·성공·실패·업스트림 시도 누계를 제공한다. 누계와 서킷 상태는 프로세스 재시작 시 초기화되며, SQLite 사용량과 쿨다운은 유지된다.
 - 기본 실행에서는 `PARA_ADMIN_KEY`가 비어 있으면 관리 화면과 메트릭이 비활성화된다. 라우터 키와 같으면 서버가 시작하지 않는다. Basic 인증을 루프백 밖에서 사용하려면 TLS를 적용한다.
@@ -45,7 +45,7 @@ env -u PARA_ADMIN_KEY ./bin/para -config config.yaml -local-admin
 2. 모델의 `free_verified`, 근거 URL `evidence`, UTC 확인일 `verified_at`, `data_use`를 기록한다. 확인일 포함 30일 동안 라우팅에 사용할 수 있다. `unknown`과 `may_train` 모델에는 명시적인 `allow_data_use`가 필요하다. OpenRouter는 `:free` 모델만 요청하고 입력·출력 가격 상한을 0으로 지정한다. [Groq](https://console.groq.com/docs/api-reference) · [OpenRouter](https://openrouter.ai/blog/tutorials/how-to-get-the-lowest-cost-llm-inference-on-openrouter/) · [Gemini](https://aistudio.google.com/docs/openai)
 3. 같은 할당량을 소비하는 공급자·모델에 동일한 `group`과 충분한 여유를 둔 양수 `rpm`, `rpd`, `tpm`을 설정한다. 공급자 키는 설정이 참조하는 환경변수에 주입한다.
 
-`go run ./internal/catalog/cmd/revalidate -config config.yaml`은 근거 만료일과 카탈로그 상태를 JSON으로 출력한다. `renew_within_seven_days`는 근거를 다시 확인할 시점이다. 명령은 라우터 키를 요구하지 않고, 근거 URL이나 공급자에 접속하지 않는다. 실제 무료 조건은 운영자가 공식 문서에서 확인한다. 새 공급자는 [어댑터 추가 가이드](internal/provider/ADAPTERS.md)를 참고한다.
+`go run ./internal/catalog/cmd/revalidate -config config.yaml`은 YAML에 기록된 근거 만료일과 카탈로그 상태를 JSON으로 출력한다. SQLite에 저장한 HOJ 설정의 적용 상태는 관리 화면에서 확인한다. `renew_within_seven_days`는 근거를 다시 확인할 시점이다. 명령은 라우터 키를 요구하지 않고, 근거 URL이나 공급자에 접속하지 않는다. 실제 무료 조건은 운영자가 공식 문서에서 확인한다. 새 공급자는 [어댑터 추가 가이드](internal/provider/ADAPTERS.md)를 참고한다.
 
 ## API와 한도
 

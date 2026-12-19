@@ -7,10 +7,10 @@ PARA의 로컬 Codex 게이트웨이는 Codex CLI가 보낸 ChatGPT 로그인 �
 Codex CLI와 같은 컴퓨터에서 PARA를 직접 실행한다. 사용할 로컬 설정 파일의 기존 `server` 항목에 `listen: 127.0.0.1:8080`을 명시한다. IPv6에서는 `listen: '[::1]:8080'`을 사용할 수 있다. 로컬 리스너를 프록시, 터널 또는 포트 전달로 외부에 노출하지 않는다.
 
 ```sh
-./bin/para -config config.yaml -codex-gateway
+./bin/para -config config.yaml
 ```
 
-`-codex-gateway`는 기본값이 꺼짐이다. 켠 상태에서 `server.listen`이 생략되었거나 루프백 IP와 포트로 명시되지 않았으면 시작 시 오류가 발생한다.
+Codex 라우팅은 `server.listen`에 루프백 IP와 포트를 명시한 경우에만 기본 활성화된다. 주소를 생략하거나 루프백 밖에서 리슨하면 서버는 실행되지만 `/codex` 경로는 열리지 않는다. `/admin/`의 Codex 섹션에서 실제 동작 상태, 비활성화 이유 및 현재 주소에 맞는 TOML 예제를 확인할 수 있다. 관리 화면에서 저장한 활성화 설정은 즉시 적용되고 재시작 후에도 유지된다. `-codex-gateway=false`는 저장 설정에 우선한다.
 
 ## Codex CLI 설정
 
@@ -24,7 +24,7 @@ export CODEX_PARA_KEY
 Codex CLI의 `config.toml`에 아래 설정을 병합한다. `model`에는 로그인할 워크스페이스에서 사용 가능하고 설치한 Codex 버전에 모델 정보가 포함된 모델 ID를 지정한다. 별도 모델 정보가 필요한 경우 공식 문서의 `model_catalog_json` 설정을 참고한다. `model`, `model_provider`, `web_search`는 TOML의 최상위 항목이다. [OpenAI의 모델 카탈로그 설정](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#configure-your-model-catalog)
 
 ```toml
-model = "gpt-6-sol" # 워크스페이스와 Codex 버전에서 지원하는 모델 ID로 변경
+model = "<지원되는 모델 ID>"
 model_provider = "para-codex"
 web_search = "disabled"
 

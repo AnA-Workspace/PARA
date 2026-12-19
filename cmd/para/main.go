@@ -11,13 +11,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
-
-	"go.yaml.in/yaml/v3"
 
 	"para/internal/admin"
 	"para/internal/catalog"
@@ -30,10 +27,10 @@ import (
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to the PARA catalog")
 	localAdmin := flag.Bool("local-admin", false, "allow unauthenticated administration on an explicitly configured loopback listener")
-	codexGateway := flag.Bool("codex-gateway", false, "enable ChatGPT sign-in passthrough on an explicitly configured loopback listener")
+	codexGateway := flag.Bool("codex-gateway", true, "enable ChatGPT sign-in passthrough on an explicitly configured loopback listener")
 	flag.Parse()
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if err := run(*configPath, serverOptions{localAdmin: *localAdmin, codexGateway: *codexGateway}, logger); err != nil {
+	if err := run(*configPath, serverOptions{localAdmin: *localAdmin, disableCodex: !*codexGateway}, logger); err != nil {
 		logger.Error(err.Error())
 		os.Exit(1)
 	}
@@ -41,28 +38,22 @@ func main() {
 
 type serverOptions struct {
 	localAdmin     bool
-	codexGateway   bool
+	disableCodex   bool
 	codexTransport http.RoundTripper
 }
 
 func run(configPath string, opts serverOptions, logger *slog.Logger) error {
-	cfg, err := catalog.Load(configPath)
+	config, err := catalog.Read(configPath)
 	if err != nil {
-		return err // The catalog reports sanitized configuration diagnostics.
+		return err
 	}
-	if opts.localAdmin && !explicitLoopback(configPath, cfg.Listen) {
-		return errors.New("-local-admin requires an explicit loopback IP:port in server.listen")
-	}
-	if opts.codexGateway && !explicitLoopback(configPath, cfg.Listen) {
-		return errors.New("-codex-gateway requires an explicit loopback IP:port in server.listen")
-	}
-	handler, closeStores, err := openHandler(cfg, os.Getenv("PARA_ADMIN_KEY"), opts, logger)
+	handler, closeStores, err := openHandler(config, os.Getenv("PARA_ADMIN_KEY"), opts, logger)
 	if err != nil {
 		return err
 	}
 	defer closeStores()
 
-	listener, err := net.Listen("tcp", cfg.Listen)
+	listener, err := net.Listen("tcp", config.Listen())
 	if err != nil {
 		return errors.New("cannot listen on configured address")
 	}
@@ -98,46 +89,56 @@ func run(configPath string, opts serverOptions, logger *slog.Logger) error {
 	return nil
 }
 
-// The catalog fills in a default, so verify that the validated address was
-// explicitly set before enabling a loopback-only feature.
-func explicitLoopback(configPath, listen string) bool {
-	addr, err := netip.ParseAddrPort(listen)
-	if err != nil || !addr.Addr().IsLoopback() {
-		return false
+func openHandler(config *catalog.File, adminKey string, opts serverOptions, logger *slog.Logger) (http.Handler, func(), error) {
+	loopback := config.ExplicitLoopback()
+	if opts.localAdmin && !loopback {
+		return nil, nil, errors.New("-local-admin requires an explicit loopback IP:port in server.listen")
 	}
-	f, err := os.Open(configPath)
+	state, err := operator.Open(config.Server.DBPath + ".operator.db")
 	if err != nil {
-		return false
+		return nil, nil, errors.New("cannot open operator database")
 	}
-	defer f.Close()
-	var raw struct{ Server struct{ Listen string } }
-	return yaml.NewDecoder(f).Decode(&raw) == nil && raw.Server.Listen == listen
-}
-
-func openHandler(cfg *catalog.Config, adminKey string, opts serverOptions, logger *slog.Logger) (http.Handler, func(), error) {
+	hoj, err := state.HOJ(context.Background())
+	if err != nil {
+		state.Close()
+		return nil, nil, errors.New("cannot load saved HOJ settings")
+	}
+	cfg, err := config.Resolve(hoj)
+	if err != nil {
+		state.Close()
+		return nil, nil, err
+	}
 	if adminKey != "" && adminKey == cfg.RouterKey {
+		state.Close()
 		return nil, nil, errors.New("PARA_ADMIN_KEY must differ from the router key")
 	}
 	store, err := quota.Open(cfg.DBPath)
 	if err != nil {
+		state.Close()
 		return nil, nil, errors.New("cannot open quota database")
-	}
-	state, err := operator.Open(cfg.DBPath + ".operator.db")
-	if err != nil {
-		store.Close()
-		return nil, nil, errors.New("cannot open operator database")
 	}
 	api := gateway.NewWithOperator(cfg, store, logger, state)
 	var codexAPI http.Handler
-	if opts.codexGateway {
+	if loopback && !opts.disableCodex {
 		adminDigest := sha256.Sum256([]byte(adminKey))
 		codexAPI = codex.New(func(ctx context.Context, key string) bool {
 			digest := sha256.Sum256([]byte(key))
 			return subtle.ConstantTimeCompare(digest[:], adminDigest[:]) == 0 && api.ValidClientKey(ctx, key)
 		}, opts.codexTransport)
+		upstream := codexAPI
+		codexAPI = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			enabled, err := state.CodexEnabled(r.Context())
+			if err != nil || !enabled {
+				http.NotFound(w, r)
+				return
+			}
+			upstream.ServeHTTP(w, r)
+		})
 	}
 	handler := routes(api, store, admin.Options{
 		Key: adminKey, LocalOnly: opts.localAdmin, Operator: state, DefaultStrategy: cfg.Strategy,
+		Catalog: cfg, ValidateHOJ: config.ValidateHOJ,
+		Codex: admin.CodexOptions{Listen: cfg.Listen, ExplicitLoopback: loopback, DisabledByFlag: opts.disableCodex},
 	}, codexAPI)
 	return handler, func() { state.Close(); store.Close() }, nil
 }

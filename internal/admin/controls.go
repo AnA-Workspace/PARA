@@ -1,37 +1,78 @@
 package admin
 
 import (
-	"context"
 	"errors"
 	"html/template"
 	"mime"
+	"net"
 	"net/http"
 
 	"para/internal/operator"
 )
 
 type controls struct {
+	Codex            codexStatus
+	HOJ              *hojStatus
 	Current, Default string
 	Strategies       []string
 	Keys             []operator.Key
 }
 
-func loadControls(ctx context.Context, store *operator.Store, defaultStrategy string) (*controls, error) {
+type CodexOptions struct {
+	Listen                           string
+	ExplicitLoopback, DisabledByFlag bool
+}
+
+type codexStatus struct {
+	CodexOptions
+	Enabled, Saved, Effective bool
+	Endpoint, ExampleEndpoint string
+}
+
+func loadControls(r *http.Request, opts Options) (*controls, error) {
+	ctx, store := r.Context(), opts.Operator
 	current, err := store.Strategy(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if current == "" {
-		current = defaultStrategy
+		current = opts.DefaultStrategy
 	}
 	keys, err := store.ListKeys(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &controls{Current: current, Default: defaultStrategy, Strategies: operator.Strategies(), Keys: keys}, nil
+	enabled, saved, err := store.CodexPreference(ctx)
+	if err != nil {
+		return nil, err
+	}
+	codex := codexStatus{
+		CodexOptions: opts.Codex, Enabled: enabled, Saved: saved,
+		Effective:       enabled && opts.Codex.ExplicitLoopback && !opts.Codex.DisabledByFlag,
+		ExampleEndpoint: "http://127.0.0.1:8080/codex",
+	}
+	if codex.ExplicitLoopback {
+		listen := codex.Listen
+		if host, port, _ := net.SplitHostPort(listen); port == "0" {
+			if addr, ok := ctx.Value(http.LocalAddrContextKey).(net.Addr); ok {
+				if _, port, err := net.SplitHostPort(addr.String()); err == nil {
+					listen = net.JoinHostPort(host, port)
+				}
+			}
+		}
+		codex.ExampleEndpoint = "http://" + listen + "/codex"
+		if codex.Effective {
+			codex.Endpoint = codex.ExampleEndpoint
+		}
+	}
+	settings := &controls{Codex: codex, Current: current, Default: opts.DefaultStrategy, Strategies: operator.Strategies(), Keys: keys}
+	if opts.Catalog != nil && opts.ValidateHOJ != nil {
+		settings.HOJ, err = loadHOJ(ctx, opts.Catalog, store)
+	}
+	return settings, err
 }
 
-func writeOperator(w http.ResponseWriter, r *http.Request, csrf *http.CrossOriginProtection, store *operator.Store) {
+func writeOperator(w http.ResponseWriter, r *http.Request, csrf *http.CrossOriginProtection, opts Options) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "POST 요청만 허용됩니다.", http.StatusMethodNotAllowed)
@@ -47,7 +88,11 @@ func writeOperator(w http.ResponseWriter, r *http.Request, csrf *http.CrossOrigi
 		http.Error(w, "관리 화면의 폼을 사용하세요.", http.StatusUnsupportedMediaType)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	var maxBytes int64 = 1024
+	if r.URL.Path == "/admin/hoj" {
+		maxBytes = 256 << 10
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	if err := r.ParseForm(); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -58,9 +103,23 @@ func writeOperator(w http.ResponseWriter, r *http.Request, csrf *http.CrossOrigi
 		return
 	}
 
-	ctx := r.Context()
+	ctx, store := r.Context(), opts.Operator
 	var err error
 	switch r.URL.Path {
+	case "/admin/codex":
+		enabled, ok := formBool(r.PostForm["enabled"])
+		if !ok || len(r.PostForm) != 1 || r.URL.Query().Has("enabled") {
+			http.Error(w, "Codex 활성화 또는 비활성화 중 하나를 선택하세요.", http.StatusBadRequest)
+			return
+		}
+		err = store.SetCodexEnabled(ctx, enabled)
+	case "/admin/hoj":
+		settings, validationErr := parseHOJForm(r.PostForm, opts.ValidateHOJ)
+		if validationErr != nil {
+			http.Error(w, validationErr.Error(), http.StatusBadRequest)
+			return
+		}
+		err = store.SetHOJ(ctx, settings)
 	case "/admin/strategy":
 		err = store.SetStrategy(ctx, r.PostForm.Get("strategy"))
 	case "/admin/keys/revoke":
@@ -106,4 +165,18 @@ func sameOrigin(r *http.Request, csrf *http.CrossOriginProtection) bool {
 		scheme = "https"
 	}
 	return r.Header.Get("Origin") == scheme+"://"+r.Host
+}
+
+func formBool(values []string) (value, valid bool) {
+	if len(values) != 1 {
+		return false, false
+	}
+	switch values[0] {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	default:
+		return false, false
+	}
 }

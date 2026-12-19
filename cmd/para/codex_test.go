@@ -3,12 +3,12 @@ package main
 import (
 	"encoding/base64"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -33,13 +33,8 @@ func TestCodexRequiresExplicitLoopback(t *testing.T) {
 			if err := os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			err = run(path, serverOptions{codexGateway: true}, slog.New(slog.DiscardHandler))
-			if err == nil || (!strings.Contains(err.Error(), "-codex-gateway requires an explicit loopback") &&
-				!(name == "hostname" && strings.Contains(err.Error(), "requires IP:port"))) {
-				t.Fatalf("expected listen rejection, got %v", err)
-			}
-			if _, err := os.Stat(filepath.Join(filepath.Dir(path), "quota.db")); !os.IsNotExist(err) {
-				t.Fatal("invalid loopback configuration opened the database")
+			if config, err := catalog.Read(path); err == nil && config.ExplicitLoopback() {
+				t.Fatal("unsafe listener accepted")
 			}
 		})
 	}
@@ -47,11 +42,11 @@ func TestCodexRequiresExplicitLoopback(t *testing.T) {
 
 func TestCodexRoutesAndClientKeys(t *testing.T) {
 	path := testCatalog(t)
-	cfg, err := catalog.Load(path)
+	config, err := catalog.Read(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !explicitLoopback(path, cfg.Listen) {
+	if !config.ExplicitLoopback() {
 		t.Fatal("explicit loopback was rejected")
 	}
 	const chatGPT = "Bearer chatgpt-test-token"
@@ -68,8 +63,8 @@ func TestCodexRoutesAndClientKeys(t *testing.T) {
 	})
 	start := func(adminKey string, enabled bool) *httptest.Server {
 		t.Helper()
-		h, closeStores, err := openHandler(cfg, adminKey, serverOptions{
-			codexGateway: enabled, codexTransport: transport,
+		h, closeStores, err := openHandler(config, adminKey, serverOptions{
+			disableCodex: !enabled, codexTransport: transport,
 		}, slog.New(slog.DiscardHandler))
 		if err != nil {
 			t.Fatal(err)
@@ -103,10 +98,24 @@ func TestCodexRoutesAndClientKeys(t *testing.T) {
 		return string(data)
 	}
 	const list = "/codex/models?client_version=0.178.0"
+	adminAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:"+testAdminKey))
+	pageContains := func(server *httptest.Server, fragments ...string) string {
+		t.Helper()
+		page := check(server, "GET", "/admin/", "", adminAuth, 200)
+		for _, fragment := range fragments {
+			if !strings.Contains(html.UnescapeString(page), fragment) {
+				t.Errorf("dashboard missing %q", fragment)
+			}
+		}
+		return page
+	}
 	disabled := start(testAdminKey, false)
 	check(disabled, "GET", list, testAPIKey, chatGPT, 404)
 	check(disabled, "POST", "/codex/responses", testAPIKey, chatGPT, 404)
+	pageContains(disabled, "현재 라우팅 <strong>사용 불가", "-codex-gateway=false")
 	enabled := start(testAdminKey, true)
+	pageContains(enabled, "기본 설정 <strong>활성화", "현재 라우팅 <strong>사용 가능",
+		"base_url = \""+enabled.URL+"/codex\"", "CODEX_PARA_KEY", "X-PARA-Key")
 	check(enabled, "GET", list, "", chatGPT, 401)
 	check(enabled, "GET", list, testAdminKey, chatGPT, 401)
 	check(enabled, "GET", list, "invalid", chatGPT, 401)
@@ -130,7 +139,6 @@ func TestCodexRoutesAndClientKeys(t *testing.T) {
 		t.Fatal("admin did not issue a managed key")
 	}
 	check(enabled, "GET", list, managed[1], chatGPT, 200)
-	adminAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:"+testAdminKey))
 	page := check(enabled, "GET", "/admin/", "", adminAuth, 200)
 	id := regexp.MustCompile(`name="id" value="([a-f0-9]{32})"`).FindStringSubmatch(page)
 	if id == nil {
@@ -140,7 +148,29 @@ func TestCodexRoutesAndClientKeys(t *testing.T) {
 	check(start(managed[1], true), "GET", list, managed[1], chatGPT, 401)
 	adminPost(t, enabled, "/admin/keys/revoke", testAdminKey, enabled.URL, "", "id="+id[1], 303)
 	check(enabled, "GET", list, managed[1], chatGPT, 401)
-	if upstreamCalls.Load() != 2 {
-		t.Fatalf("got %d upstream calls, want 2", upstreamCalls.Load())
+	adminPost(t, enabled, "/admin/codex", testAdminKey, enabled.URL, "", "enabled=false", 303)
+	for _, body := range []string{"", "enabled=", "enabled=on", "enabled=true&enabled=false", "enabled=true&enabled=true"} {
+		adminPost(t, enabled, "/admin/codex", testAdminKey, enabled.URL, "", body, 400)
+	}
+	adminPost(t, enabled, "/admin/codex?enabled=true", testAdminKey, enabled.URL, "", "enabled=true", 400)
+	adminPost(t, enabled, "/admin/codex", testAdminKey, "https://other.example", "", "enabled=true", 403)
+	check(enabled, "GET", list, testAPIKey, chatGPT, 404)
+	pageContains(enabled, "저장된 설정 <strong>비활성화", "현재 라우팅 <strong>사용 불가")
+	reopened := start(testAdminKey, true)
+	check(reopened, "GET", list, testAPIKey, chatGPT, 404)
+	adminPost(t, reopened, "/admin/codex", testAdminKey, reopened.URL, "", "enabled=true", 303)
+	check(reopened, "GET", list, testAPIKey, chatGPT, 200)
+	check(disabled, "GET", list, testAPIKey, chatGPT, 404)
+	pageContains(disabled, "저장된 설정 <strong>활성화", "현재 라우팅 <strong>사용 불가", "-codex-gateway=false")
+
+	for _, listen := range []string{"", "0.0.0.0:0", "192.0.2.1:0"} {
+		config.Server.Listen = listen
+		ineligible := start(testAdminKey, true)
+		check(ineligible, "GET", list, testAPIKey, chatGPT, 404)
+		check(ineligible, "POST", "/codex/responses", testAPIKey, chatGPT, 404)
+		pageContains(ineligible, "저장된 설정 <strong>활성화", "현재 라우팅 <strong>사용 불가", "루프백 IP와 포트를 명시")
+	}
+	if upstreamCalls.Load() != 3 {
+		t.Fatalf("got %d upstream calls, want 3", upstreamCalls.Load())
 	}
 }
