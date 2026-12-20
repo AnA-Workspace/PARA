@@ -159,3 +159,28 @@ func TestCustomWeightedSelectionAndDeclarationOrderTies(t *testing.T) {
 	}
 	f.assertCalls(t, "gemini/gamma")
 }
+
+func TestPreviewUsesRuntimeCandidatesWithoutDispatch(t *testing.T) {
+	f := newFixture(t, []testProvider{groq, openRouter, gemini}, func(w http.ResponseWriter, _ *http.Request, _ mockCall) {
+		t.Error("preview dispatched a provider")
+	}, func(text string) string { return text + gatewayAliases })
+	status, _, body := f.request(t, http.MethodPost, "/admin/routes/preview", routerKey, chatBody("logical-a", ""))
+	if status != http.StatusOK || !strings.Contains(body, `"revision":"yaml-v1"`) || !strings.Contains(body, `"reason":"eligible"`) {
+		t.Fatalf("status=%d body=%s", status, body)
+	}
+	if strings.Contains(body, "secret-") || !strings.Contains(body, "groq/alpha") || !strings.Contains(body, "openrouter/org/bravo:free") {
+		t.Fatalf("preview omitted candidates or exposed a credential: %s", body)
+	}
+	var result struct {
+		Candidates []struct {
+			Model string `json:"model"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal([]byte(body), &result); err != nil || len(result.Candidates) != 2 || result.Candidates[0].Model != "groq/alpha" || result.Candidates[1].Model != "openrouter/org/bravo:free" {
+		t.Fatalf("preview order mismatch: %s (%v)", body, err)
+	}
+	f.assertCalls(t)
+	if got := f.handler.Snapshot(); got.Requests != 0 || got.Succeeded != 0 || got.Failed != 0 {
+		t.Fatalf("preview mutated gateway request state: %+v", got)
+	}
+}
