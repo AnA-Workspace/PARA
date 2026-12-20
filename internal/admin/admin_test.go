@@ -29,7 +29,7 @@ func request(h http.Handler, method, path, user, key string) *httptest.ResponseR
 }
 
 func TestProtectedEndpoints(t *testing.T) {
-	for _, path := range []string{"/admin", "/admin/", "/metrics"} {
+	for _, path := range []string{"/metrics"} {
 		t.Run(path, func(t *testing.T) {
 			calls := 0
 			source := SnapshotFunc(func(context.Context) (Snapshot, error) {

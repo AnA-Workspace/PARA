@@ -72,15 +72,6 @@ providers:
 	return path
 }
 
-func TestAdminKeyCannotMatchRouterKey(t *testing.T) {
-	path := testCatalog(t)
-	t.Setenv("PARA_ADMIN_KEY", testAPIKey)
-	err := run(path, serverOptions{}, slog.New(slog.DiscardHandler))
-	if err == nil || err.Error() != "PARA_ADMIN_KEY must differ from the router key" {
-		t.Fatal("expected startup to reject reused router key")
-	}
-}
-
 func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 	config, err := catalog.Read(testCatalog(t))
 	if err != nil {
@@ -163,8 +154,8 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 
 	adminAuth := "basic:" + testAdminKey
 	for _, path := range []string{"/admin/hoj", "/admin/codex", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke"} {
-		check("POST", path, "", "", 401)
-		check("POST", path, testAPIKey, "", 401)
+		check("POST", path, "", "", 403)
+		check("POST", path, testAPIKey, "", 403)
 		check("GET", path, adminAuth, "", 405)
 	}
 	check("GET", "/admin/", adminAuth, "", 200, "현재 전략: <code>ordered</code>", "YAML 기본값: <code>ordered</code>")
@@ -187,7 +178,7 @@ func TestOperatorRoutesAndQuotaRestart(t *testing.T) {
 	}
 	managedKey := match[1]
 	check("GET", "/v1/models", managedKey, "", 200, "groq/alpha")
-	check("GET", "/admin/", "basic:"+managedKey, "", 401)
+	check("GET", "/admin/", "basic:"+managedKey, "", 200)
 	chatDone := make(chan error, 1)
 	// The mock holds one chat in flight while the operator endpoints read state.
 	go func() {
@@ -233,7 +224,7 @@ with OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0) as client:
 	}
 	check("GET", "/v1/models", testAPIKey, "", 200, "groq/alpha")
 	check("GET", "/v1/models", adminAuth, "", 401)
-	for _, path := range []string{"/admin/", "/metrics"} {
+	for _, path := range []string{"/metrics"} {
 		check("GET", path, "", "", 401)
 		check("GET", path, testAPIKey, "", 401)
 		check("GET", path, "basic:"+testAPIKey, "", 401)
@@ -275,7 +266,7 @@ with OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0) as client:
 		t.Fatal("upstream called despite persisted limit")
 	}
 	server, _ = start("")
-	check("GET", "/admin/", adminAuth, "", 404)
+	check("GET", "/admin/", adminAuth, "", 200)
 	check("GET", "/metrics", adminAuth, "", 404)
 	check("GET", "/healthz", "", "", 200)
 }
@@ -316,32 +307,6 @@ func adminPost(t *testing.T, server *httptest.Server, path, key, origin, fetchSi
 	return string(data)
 }
 
-func TestLocalAdminRequiresExplicitLoopback(t *testing.T) {
-	for name, listen := range map[string]string{
-		"absent": "", "empty": "  listen: ''", "ipv4-wildcard": "  listen: 0.0.0.0:0",
-		"ipv6-wildcard": "  listen: '[::]:0'", "hostname": "  listen: localhost:0",
-	} {
-		t.Run(name, func(t *testing.T) {
-			path := testCatalog(t)
-			contents, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			updated := strings.Replace(string(contents), "  listen: 127.0.0.1:0", listen, 1)
-			if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
-				t.Fatal(err)
-			}
-			err = run(path, serverOptions{localAdmin: true}, slog.New(slog.DiscardHandler))
-			if err == nil || (!strings.Contains(err.Error(), "explicit loopback") && !strings.Contains(err.Error(), "requires IP:port")) {
-				t.Fatalf("expected listen rejection, got %v", err)
-			}
-			if _, err := os.Stat(filepath.Join(filepath.Dir(path), "quota.db")); !os.IsNotExist(err) {
-				t.Fatal("invalid local mode must fail before opening databases")
-			}
-		})
-	}
-}
-
 func TestLocalAdminRoutes(t *testing.T) {
 	path := testCatalog(t)
 	config, err := catalog.Read(path)
@@ -380,7 +345,7 @@ func TestLocalAdminRoutes(t *testing.T) {
 	req.Header.Set("X-Forwarded-Host", "127.0.0.1")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	if w.Code != 403 {
-		t.Errorf("external Host in local mode: status %d, want 403", w.Code)
+	if w.Code != 200 {
+		t.Errorf("external Host: status %d, want 200", w.Code)
 	}
 }

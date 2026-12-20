@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -55,6 +56,15 @@ func Open(path string) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
+		f, err := os.OpenFile(abs, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
+		}
+		err = f.Chmod(0600)
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
 		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
 		dsn = uri.String()
 	}
@@ -63,7 +73,8 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS client_keys (
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS provider_credentials (provider TEXT PRIMARY KEY, secret TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS client_keys (
  id TEXT NOT NULL PRIMARY KEY, label TEXT NOT NULL,
  created_ns INTEGER NOT NULL, digest BLOB NOT NULL UNIQUE);
  CREATE TABLE IF NOT EXISTS routing_override (

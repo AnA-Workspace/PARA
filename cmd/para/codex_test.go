@@ -126,7 +126,7 @@ func TestCodexRoutesAndClientKeys(t *testing.T) {
 	check(enabled, "GET", "/v1/models", testAPIKey, chatGPT, 401)
 	check(enabled, "GET", "/v1/models", "", "Bearer "+testAPIKey, 200)
 	check(enabled, "POST", "/v1/responses", testAPIKey, chatGPT, 404)
-	check(enabled, "GET", "/admin/", "", "", 401)
+	check(enabled, "GET", "/admin/", "", "", 200)
 	if upstreamCalls.Load() != 0 {
 		t.Fatal("unsupported or unauthorized request reached the upstream")
 	}

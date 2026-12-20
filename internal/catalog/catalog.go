@@ -87,9 +87,10 @@ func (c *Config) Models() []string {
 }
 
 type File struct {
-	Version yaml.Node
-	Routing struct{ Strategy string }
-	Server  struct {
+	credentials map[string]string
+	Version     yaml.Node
+	Routing     struct{ Strategy string }
+	Server      struct {
 		Listen string
 		DBPath string `yaml:"db_path"`
 		KeyEnv string `yaml:"api_key_env"`
@@ -251,7 +252,7 @@ func (cfg *File) resolve(hoj *HOJSettings, now time.Time, audit, strictHOJ bool)
 			return nil, fmt.Errorf("%s: inconsistent shared group limits", p.ID)
 		}
 		groups[p.Group] = limits
-		key := os.Getenv(p.KeyEnv)
+		key := cfg.providerKey(p.ID, p.KeyEnv)
 		if key != "" && !audit {
 			if !token.MatchString(key) || keys[key] {
 				return nil, fmt.Errorf("%s: invalid or reused key", p.ID)
@@ -262,7 +263,7 @@ func (cfg *File) resolve(hoj *HOJSettings, now time.Time, audit, strictHOJ bool)
 			return nil, err
 		}
 	}
-	c.hojKeyPresent = strings.TrimSpace(os.Getenv(c.hojKeyEnv)) != ""
+	c.hojKeyPresent = strings.TrimSpace(cfg.providerKey("hoj", c.hojKeyEnv)) != ""
 	return c, nil
 }
 

@@ -9,7 +9,7 @@ Go 1.25 이상에서 빌드한다. 예제 설정은 모든 공급자를 비활�
 ```sh
 cp config.example.yaml config.yaml
 read -rs PARA_API_KEY
-read -rs PARA_ADMIN_KEY # 관리 기능이 필요 없으면 빈 값
+read -rs PARA_ADMIN_KEY # 메트릭 인증용 (선택 사항)
 export PARA_API_KEY PARA_ADMIN_KEY
 CGO_ENABLED=0 go build -o bin/para ./cmd/para
 ./bin/para -config config.yaml
@@ -24,20 +24,10 @@ Codex CLI를 ChatGPT 로그인으로 연결하려면 [로컬 Codex 게이트웨�
 ## 운영 상태와 관리 화면
 
 - `GET /healthz`는 인증 없이 `ok`를 반환하는 프로세스 생존 확인이다. 공급자의 가용성이나 무료 조건은 확인하지 않는다. Docker의 상태 검사도 이 경로를 사용한다.
-- 브라우저에서 `http://127.0.0.1:8080/admin/`을 열고 사용자 이름 `admin`, 비밀번호 `PARA_ADMIN_KEY`로 로그인한다. 공급자·모델 상태와 할당량을 확인하고, `free/auto` 전략과 Codex 활성화 여부를 변경하거나 API 호출 키를 발급·폐기할 수 있다. [HOJ 설정](docs/providers.md)도 편집할 수 있으며 서버를 재시작하면 적용된다. 다른 공급자 설정은 YAML에서 관리한다.
+- 브라우저에서 `http://127.0.0.1:8080/admin/`을 연다. 관리 화면에는 로그인이 없으며 해당 주소에 접근하는 사람은 설정과 키를 변경할 수 있다. 공급자·모델 상태와 할당량을 확인하고, `free/auto` 전략과 Codex 활성화 여부를 변경하거나 API 호출 키를 발급·폐기할 수 있다. [HOJ 설정](docs/providers.md)도 편집할 수 있으며 서버를 재시작하면 적용된다. Groq/OpenRouter/Gemini/HOJ API 키도 저장·교체·삭제·환경 초기화할 수 있다. 키 변경은 재시작 후 적용된다. [저장 및 삭제 의미](internal/admin/README.md)를 확인한다.
 - 발급된 호출 키는 발급 직후 한 번만 볼 수 있다. 관리 화면에는 이름, 공개 ID, 발급 시각만 표시된다. 호출 키와 전략 변경은 `server.db_path`에 `.operator.db`를 붙인 별도 SQLite 파일에 저장되며 재시작 후에도 유지된다. 전략 변경은 `free/auto`에만 적용되며 YAML 기본값보다 우선한다.
-- `GET /metrics`는 동일한 Basic 인증을 쓰는 Prometheus 텍스트 엔드포인트다. 모델·공급자 수와 인증된 채팅 요청·성공·실패·업스트림 시도 누계를 제공한다. 누계와 서킷 상태는 프로세스 재시작 시 초기화되며, SQLite 사용량과 쿨다운은 유지된다.
-- 기본 실행에서는 `PARA_ADMIN_KEY`가 비어 있으면 관리 화면과 메트릭이 비활성화된다. 라우터 키와 같으면 서버가 시작하지 않는다. Basic 인증을 루프백 밖에서 사용하려면 TLS를 적용한다.
-
-### 로컬에서 로그인 생략
-
-직접 실행하는 개인용 인스턴스에서만 `config.yaml`의 `server.listen`을 `127.0.0.1:8080` 또는 `[::1]:8080`처럼 루프백 IP와 포트로 명시하고 다음과 같이 실행한다.
-
-```sh
-env -u PARA_ADMIN_KEY ./bin/para -config config.yaml -local-admin
-```
-
-이 모드에서는 관리 화면과 메트릭에 로그인 없이 접근할 수 있다. API 호출에는 여전히 Bearer 키가 필요하다. 로컬 리스너를 프록시, 터널, 포트 전달 등으로 노출하지 않는다. Docker 배포에는 이 옵션을 사용하지 않는다.
+- `GET /metrics`는 별도의 `PARA_ADMIN_KEY` Basic 인증을 쓰는 Prometheus 텍스트 엔드포인트다. 모델·공급자 수와 인증된 채팅 요청·성공·실패·업스트림 시도 누계를 제공한다. 누계와 서킷 상태는 프로세스 재시작 시 초기화되며, SQLite 사용량과 쿨다운은 유지된다.
+- `PARA_ADMIN_KEY`가 비어 있으면 메트릭만 비활성화된다. 관리 화면은 LAN HTTP에서도 로그인 없이 사용할 수 있다. API 호출에는 여전히 Bearer 키가 필요하다. `-local-admin`은 기존 로컬 메트릭 호환용이며 관리 화면에 필요하지 않다.
 
 ## 무료 모델 등록
 
