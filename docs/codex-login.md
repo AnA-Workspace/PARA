@@ -10,10 +10,10 @@ Official contracts researched 2026-12-20:
 `codexlogin.New(ctx, Factory, rpcTimeout)` initializes and reads account state.
 Production factory: `ProcessFactory(ProcessConfig{Executable: absoluteCodexPath,
 StateDir: absolutePrivatePARAStateRoot})`. No runtime is started until New is
-called. Install an official Codex release separately; missing binaries return
-ErrRuntime with configuration guidance. This implementation was tested with
-mock protocol only, not a live release. Pin and validate the deployed runtime
-against its generated app-server schema before rollout.
+called. The [Docker `codex-login` target](docker.md#대시보드에서-codex-로그인-사용)
+installs a pinned official release and sets the executable path. For other
+deployments, install and configure an official release separately. Missing
+binaries return ErrRuntime with configuration guidance.
 
 The factory starts exactly:
 `codex -c 'cli_auth_credentials_store="file"' app-server --listen stdio://`

@@ -17,7 +17,7 @@ fi
 기존 설정이나 별도 파일을 쓰는 경우에도 `server.listen`은 `0.0.0.0:8080`, `server.db_path`는 `/var/lib/para/para.db`, `server.api_key_env`는 `PARA_API_KEY`로 설정한다. 컨테이너의 UID/GID `10001:10001`에 파일 읽기 권한이 필요하다. `PARA_CONFIG_FILE`을 지정하면 Compose와 아래 CLI 명령에서 다른 설정 파일을 사용할 수 있다. 절대 경로를 권장한다.
 
 - `PARA_API_KEY`: 필수 API 키. 유효한 키가 없으면 서버가 시작하지 않는다.
-- `PARA_ADMIN_KEY`: 관리 화면과 메트릭의 Basic 인증에 사용하는 키. API 키와 다른 값을 사용한다. 설정하지 않으면 관리 화면과 메트릭이 비활성화된다. 호스트의 게시 주소가 루프백이어도 컨테이너 안에서는 `0.0.0.0`에 바인드하므로 `-local-admin`은 사용할 수 없다.
+- `PARA_ADMIN_KEY`: `/metrics`의 Basic 인증에만 사용하는 선택 키. API 키와 다른 값을 사용한다. 설정하지 않으면 `/metrics`만 비활성화된다.
 - `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`: 사용할 공급자의 키만 선택적으로 전달한다. 예시 설정은 모든 공급자가 비활성화된 상태이며, 공식 무료 조건과 유료 전환 차단을 확인한 공급자만 설정에서 활성화한다.
 
 배포 셸에 필요한 키를 환경변수로 내보낸다. Bash에서는 다음처럼 입력을 숨길 수 있다.
@@ -55,7 +55,21 @@ docker run -d --name para --restart unless-stopped --stop-timeout 80 \
   para:local
 ```
 
-Buildx가 없는 환경에서 Docker가 기존 빌더를 지원하면 `DOCKER_BUILDKIT=0 docker build -t para:local .`로 빌드할 수 있다. 두 실행 방법은 같은 기본 포트와 볼륨을 쓰므로 한 가지 방법만 사용한다.
+Buildx가 없는 환경에서 Docker가 기존 빌더를 지원하면 `DOCKER_BUILDKIT=0 docker build --target runtime -t para:local .`로 기본 이미지를 빌드할 수 있다. 두 실행 방법은 같은 기본 포트와 볼륨을 쓰므로 한 가지 방법만 사용한다.
+
+## 대시보드에서 Codex 로그인 사용
+
+기본 이미지에는 Codex가 없다. 대시보드 로그인이 필요하면 `codex-login` 대상을 빌드한다. 이 대상은 공식 Codex CLI `0.179.0`의 Linux musl 바이너리(`amd64` 또는 `arm64`)를 SHA-256으로 확인해 설치한다.
+
+```sh
+docker build --target codex-login -t para:codex-login-0.179.0 .
+```
+
+기존 빌더에서는 위 명령에도 `DOCKER_BUILDKIT=0`을 붙인다. Docker CLI 실행 예제에서 이미지 태그를 `para:codex-login-0.179.0`으로 바꾼다. 이미 배포된 경우 기존 설정 파일과 환경변수, `/var/lib/para` 볼륨을 그대로 연결한다. 이미지는 `PARA_CODEX_EXECUTABLE=/usr/local/bin/codex`를 기본 설정한다. 기본 DB 경로를 사용하면 PARA가 `/var/lib/para/para.db.codex-state/para-codex-login`을 전용 `CODEX_HOME`으로 만들고 같은 볼륨에 상태를 보존한다. 별도의 `CODEX_HOME` 설정이나 개인 Codex 홈 마운트는 필요 없다.
+
+`/admin/codex-login/status`에서 런타임 연결 및 로그인 상태를 확인할 수 있다. 다른 컴퓨터에서 브라우저로 관리 화면을 열었다면 **기기 코드 로그인 시작**을 누른다. 화면에 나온 인증 URL을 열어 코드를 입력하고 승인이 끝나면 관리 화면에서 상태를 새로고침한다. 워크스페이스에서 기기 코드 로그인을 허용해야 할 수 있다. **브라우저로 로그인 시작**의 콜백은 컨테이너 내부 루프백에서 대기하므로 PARA HTTP 포트를 게시하는 것만으로는 연결되지 않는다.
+
+대시보드 로그인 세션은 공식 앱 서버 전용이다. `/codex` 패스스루는 별도 기능이며, 사용할 수 있는 환경에서도 호출자 자신의 ChatGPT Bearer와 PARA 키가 필요하다. `/v1`의 인증과 공급자 키도 그대로 유지된다.
 
 ## 상태 확인 및 중지
 
@@ -63,6 +77,6 @@ Buildx가 없는 환경에서 Docker가 기존 빌더를 지원하면 `DOCKER_BU
 curl -fsS "http://127.0.0.1:${PARA_PORT:-8080}/healthz"
 ```
 
-이미지의 상태 검사는 컨테이너 안에서 `/healthz`에 요청한다. `PARA_PORT`는 호스트 포트만 변경한다. 상태 확인 요청에는 공급자 키가 필요하지 않다. 관리 키를 설정했다면 브라우저에서 `http://127.0.0.1:8080/admin/`을 열어 사용자 이름 `admin`과 별도 관리 키로 로그인한다. 포트를 변경했다면 변경한 포트를 사용한다. 관리 화면에서 `free/auto` 전략을 선택하고 API 호출 키를 발급·폐기할 수 있다. 발급값은 한 번만 표시된다.
+이미지의 상태 검사는 컨테이너 안에서 `/healthz`에 요청한다. `PARA_PORT`는 호스트 포트만 변경한다. 상태 확인 요청에는 공급자 키가 필요하지 않다. 관리 화면은 `http://127.0.0.1:8080/admin/`에서 별도의 로그인 없이 열린다. 포트를 변경했다면 변경한 포트를 사용한다. 관리 화면에서 `free/auto` 전략과 공급자 키를 설정하고 API 호출 키를 발급·폐기할 수 있다. 발급값은 한 번만 표시된다. 관리 화면에 접근할 수 있는 모든 사용자가 이 설정과 공유 Codex 로그인 상태를 변경할 수 있다.
 
 중지하려면 Compose는 `docker compose down`, CLI는 `docker stop para`를 실행한다. CLI로 컨테이너를 교체할 때는 중지 후 `docker rm para`를 실행하고 다시 `docker run` 한다. `/var/lib/para` 볼륨에는 기존 할당량 DB(`para.db`)와 발급 키·라우팅 전략 DB(`para.db.operator.db`)가 남는다. 최초 연결 시 Docker가 이미지에서 디렉터리의 소유권을 복사한다. 기존 볼륨을 재사용할 때도 UID `10001`이 쓸 수 있어야 한다. 상태를 보존하려면 `docker compose down -v`로 볼륨을 제거하지 않는다.
