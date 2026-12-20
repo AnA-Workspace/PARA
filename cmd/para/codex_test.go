@@ -124,7 +124,10 @@ func TestCodexRoutesAndClientKeys(t *testing.T) {
 	check(enabled, "GET", "/codex/responses", testAPIKey, chatGPT, 405)
 	check(enabled, "POST", "/codex/responses/compact", testAPIKey, chatGPT, 404)
 	check(enabled, "GET", "/v1/models", testAPIKey, chatGPT, 401)
-	check(enabled, "GET", "/v1/models", "", "Bearer "+testAPIKey, 200)
+	check(enabled, "POST", "/v1/chat/completions", testAPIKey, chatGPT, 401)
+	if body := check(enabled, "GET", "/v1/models", "", "Bearer "+testAPIKey, 200); strings.Contains(body, "codex") || !strings.Contains(body, `"id":"free/auto"`) {
+		t.Fatalf("unexpected common model listing with Codex enabled: %s", body)
+	}
 	check(enabled, "POST", "/v1/responses", testAPIKey, chatGPT, 404)
 	check(enabled, "GET", "/admin/", "", "", 200)
 	if upstreamCalls.Load() != 0 {

@@ -90,4 +90,5 @@ func TestManagedKeysAndLiveStrategy(t *testing.T) {
 	if got := f.handler.Snapshot().Strategy; got != "weighted" {
 		t.Fatalf("strategy with closed store = %q, want YAML default", got)
 	}
+	f.assertCalls(t, second, second, first, first, first)
 }
