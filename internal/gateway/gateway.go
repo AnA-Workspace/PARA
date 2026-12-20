@@ -97,6 +97,7 @@ func newHandler(config *catalog.Config, store *quota.Store, log *slog.Logger, cl
 	g.selector = g
 	g.mux.HandleFunc("/v1/models", g.auth(http.MethodGet, g.models))
 	g.mux.HandleFunc("/v1/chat/completions", g.auth(http.MethodPost, g.chat))
+	g.mux.HandleFunc("/admin/routes/preview", g.auth(http.MethodPost, g.preview))
 	return g
 }
 
@@ -186,6 +187,44 @@ func (g *gateway) models(w http.ResponseWriter, _ *http.Request) {
 type routeSummary struct {
 	Model  string `json:"model"`
 	Reason string `json:"reason"`
+}
+
+// preview is a read-only projection of the same catalog eligibility and ordering
+// used by chat. It deliberately does not inspect/reserve quota or dispatch.
+func (g *gateway) preview(w http.ResponseWriter, r *http.Request) {
+	req, status := readChat(w, r)
+	if status != 0 {
+		writeError(w, status, "invalid_preview_request", "Invalid preview request.", nil)
+		return
+	}
+	now := time.Now()
+	strategy, alias := g.config.AliasStrategy(req.model)
+	result := g.registry.EligibleCandidates(req.model, req.requirements(), now)
+	if req.model != catalog.Auto && !alias && !result.Available {
+		writeError(w, http.StatusNotFound, "model_not_found", "The requested model is unavailable.", nil)
+		return
+	}
+	candidates := append([]catalog.Candidate(nil), result.Candidates...)
+	selectedStrategy := "ordered"
+	if req.model == catalog.Auto {
+		selectedStrategy = g.strategy(r.Context())
+	} else if alias {
+		selectedStrategy = strategy
+	}
+	g.selector.Select(candidates, selectedStrategy)
+	type item struct {
+		Model  string `json:"model"`
+		Reason string `json:"reason"`
+	}
+	items := make([]item, 0, len(candidates))
+	for _, c := range candidates {
+		reason := g.blocked(c)
+		if reason == "" {
+			reason = "eligible"
+		}
+		items = append(items, item{Model: c.ID(), Reason: reason})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"model": req.model, "snapshot_at": now.UTC(), "revision": "yaml-v1", "strategy": selectedStrategy, "candidates": items})
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
