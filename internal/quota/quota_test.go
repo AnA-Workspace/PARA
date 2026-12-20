@@ -125,6 +125,44 @@ func TestSettlementCanExceedEstimate(t *testing.T) {
 	}
 }
 
+func TestReserveWindowBoundaries(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 30, 0, time.UTC)
+	s := openTest(t, ":memory:", &now)
+	ctx := t.Context()
+	// Exactly one minute old is excluded from both rolling limits; exactly
+	// midnight is included in the daily limit. Pending charges from before
+	// midnight still count toward the rolling limits while in that window.
+	execSQL(t, s.db, `INSERT INTO quota_usage VALUES
+  (1, 'shared', ?, 100, 0), (2, 'shared', ?, 7, 1), (3, 'shared', ?, 11, 0),
+  (4, 'other', ?, 100, 0)`,
+		now.Add(-time.Minute).UnixNano(), now.Add(-45*time.Second).UnixNano(),
+		now.Truncate(24*time.Hour).UnixNano(), now.UnixNano())
+	for _, limits := range []Limits{{RPM: 2}, {RPD: 1}, {TPM: 18}} {
+		if _, err := s.Reserve(ctx, "shared", limits, 1); err != ErrLimited {
+			t.Errorf("limits %+v: got %v, want ErrLimited", limits, err)
+		}
+	}
+	r, err := s.Reserve(ctx, "shared", Limits{RPM: 3, RPD: 2, TPM: 19}, 1)
+	if err != nil {
+		t.Fatalf("charge below all limits: %v", err)
+	}
+	if err := r.Cancel(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The pending charge before midnight must count for TPM; settling it still
+	// changes the same row without changing the daily request count.
+	previousDay := Reservation{store: s, id: 2}
+	if err := previousDay.Settle(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := previousDay.Settle(ctx, 100); err != ErrClosed {
+		t.Fatalf("repeat settlement: got %v, want ErrClosed", err)
+	}
+	if _, err := s.Reserve(ctx, "shared", Limits{TPM: 17}, 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRestartAndReset(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "quota.db")
