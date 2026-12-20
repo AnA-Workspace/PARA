@@ -19,6 +19,7 @@ import (
 	"para/internal/admin"
 	"para/internal/catalog"
 	"para/internal/codex"
+	"para/internal/codexlogin"
 	"para/internal/gateway"
 	"para/internal/operator"
 	"para/internal/quota"
@@ -28,18 +29,20 @@ func main() {
 	configPath := flag.String("config", "config.yaml", "path to the PARA catalog")
 	localAdmin := flag.Bool("local-admin", false, "deprecated: administration is always unauthenticated")
 	codexGateway := flag.Bool("codex-gateway", true, "enable ChatGPT sign-in passthrough on an explicitly configured loopback listener")
+	codexExecutable := flag.String("codex-executable", os.Getenv("PARA_CODEX_EXECUTABLE"), "absolute path to the official Codex executable for dashboard sign-in")
 	flag.Parse()
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if err := run(*configPath, serverOptions{localAdmin: *localAdmin, disableCodex: !*codexGateway}, logger); err != nil {
+	if err := run(*configPath, serverOptions{localAdmin: *localAdmin, disableCodex: !*codexGateway, codexExecutable: *codexExecutable}, logger); err != nil {
 		logger.Error(err.Error())
 		os.Exit(1)
 	}
 }
 
 type serverOptions struct {
-	localAdmin     bool
-	disableCodex   bool
-	codexTransport http.RoundTripper
+	localAdmin      bool
+	disableCodex    bool
+	codexTransport  http.RoundTripper
+	codexExecutable string
 }
 
 func run(configPath string, opts serverOptions, logger *slog.Logger) error {
@@ -117,6 +120,15 @@ func openHandler(config *catalog.File, adminKey string, opts serverOptions, logg
 		return nil, nil, errors.New("cannot open quota database")
 	}
 	api := gateway.NewWithOperator(cfg, store, logger, state)
+	var login *codexlogin.Manager
+	if opts.codexExecutable != "" {
+		login, err = codexlogin.New(context.Background(), codexlogin.ProcessFactory(codexlogin.ProcessConfig{Executable: opts.codexExecutable, StateDir: config.Server.DBPath + ".codex-state"}), 15*time.Second)
+		if err != nil {
+			state.Close()
+			store.Close()
+			return nil, nil, errors.New("cannot initialize configured Codex login runtime")
+		}
+	}
 	var codexAPI http.Handler
 	if loopback && !opts.disableCodex {
 		adminDigest := sha256.Sum256([]byte(adminKey))
@@ -145,7 +157,13 @@ func openHandler(config *catalog.File, adminKey string, opts serverOptions, logg
 			_, err = config.WithCredentials(values).Resolve(savedHOJ)
 			return err
 		}, Catalog: cfg, ValidateHOJ: config.ValidateHOJ,
-		Codex: admin.CodexOptions{Listen: cfg.Listen, ExplicitLoopback: loopback, DisabledByFlag: opts.disableCodex},
+		Codex: admin.CodexOptions{Listen: cfg.Listen, ExplicitLoopback: loopback, DisabledByFlag: opts.disableCodex}, CodexLogin: login,
 	}, codexAPI)
-	return handler, func() { state.Close(); store.Close() }, nil
+	return handler, func() {
+		if login != nil {
+			login.Close()
+		}
+		state.Close()
+		store.Close()
+	}, nil
 }

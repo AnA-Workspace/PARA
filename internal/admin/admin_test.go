@@ -13,10 +13,26 @@ import (
 	"testing"
 	"time"
 
+	"para/internal/codexlogin"
+	"para/internal/operator"
 	"para/internal/quota"
 )
 
 const testKey = "fixture-admin-key"
+
+type loginMock struct{ calls []string }
+
+func (m *loginMock) Snapshot() codexlogin.Status { return codexlogin.Status{State: "signed_out"} }
+func (m *loginMock) Status(context.Context) (codexlogin.Status, error) {
+	m.calls = append(m.calls, "status")
+	return m.Snapshot(), nil
+}
+func (m *loginMock) Start(_ context.Context, flow string) (codexlogin.Challenge, error) {
+	m.calls = append(m.calls, flow)
+	return codexlogin.Challenge{Type: flow, LoginID: "id", VerificationURL: "https://example.test/device", UserCode: "ONE-TIME"}, nil
+}
+func (m *loginMock) Cancel(context.Context) error { m.calls = append(m.calls, "cancel"); return nil }
+func (m *loginMock) Logout(context.Context) error { m.calls = append(m.calls, "logout"); return nil }
 
 func request(h http.Handler, method, path, user, key string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, nil)
@@ -117,6 +133,44 @@ func TestDashboardAndMetrics(t *testing.T) {
 		if strings.Contains(w.Body.String(), private) {
 			t.Error("metrics leaked an ID or credential")
 		}
+	}
+}
+
+func TestCodexLoginHTTPFormsAndOrigin(t *testing.T) {
+	db, err := os.CreateTemp(t.TempDir(), "operator-*.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	store, err := operator.Open(db.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	mock := &loginMock{}
+	h := New(Options{Operator: store, CodexLogin: mock})
+	post := func(action, origin string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/admin/codex-login", strings.NewReader("action="+action))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", origin)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := post("device", "https://other.test"); w.Code != http.StatusForbidden {
+		t.Fatalf("foreign origin status %d", w.Code)
+	}
+	if w := post("device", "http://example.com"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ONE-TIME") {
+		t.Fatalf("device login: %d %s", w.Code, w.Body.String())
+	}
+	if w := post("cancel", "http://example.com"); w.Code != http.StatusOK {
+		t.Fatalf("cancel status %d", w.Code)
+	}
+	if w := post("logout", "http://example.com"); w.Code != http.StatusOK {
+		t.Fatalf("logout status %d", w.Code)
+	}
+	if strings.Join(mock.calls, ",") != "chatgptDeviceCode,cancel,logout" {
+		t.Fatalf("calls %v", mock.calls)
 	}
 }
 

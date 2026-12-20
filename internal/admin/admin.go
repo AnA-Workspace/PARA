@@ -13,10 +13,12 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"reflect"
 	"strings"
 	"time"
 
 	"para/internal/catalog"
+	"para/internal/codexlogin"
 	"para/internal/operator"
 	"para/internal/quota"
 )
@@ -88,6 +90,7 @@ type Options struct {
 	Catalog              *catalog.Config
 	ValidateHOJ          func(catalog.HOJSettings) error
 	Codex                CodexOptions
+	CodexLogin           LoginManager
 	CredentialProviders  []catalog.CredentialProvider
 	EffectiveCredentials map[string]string
 	ValidateCredentials  func(map[string]string) error
@@ -98,6 +101,22 @@ type Options struct {
 	Health func(context.Context) error
 	// LogoSVG is the trusted static assets/para-logo.svg content, if supplied.
 	LogoSVG []byte
+}
+
+type LoginManager interface {
+	Snapshot() codexlogin.Status
+	Status(context.Context) (codexlogin.Status, error)
+	Start(context.Context, string) (codexlogin.Challenge, error)
+	Cancel(context.Context) error
+	Logout(context.Context) error
+}
+
+func hasLoginManager(m LoginManager) bool {
+	if m == nil {
+		return false
+	}
+	v := reflect.ValueOf(m)
+	return (v.Kind() != reflect.Ptr && v.Kind() != reflect.Interface) || !v.IsNil()
 }
 
 const username = "admin"
@@ -170,7 +189,7 @@ func New(opts Options) http.Handler {
 				return
 			}
 			fmt.Fprintln(w, "ok")
-		case "/admin/credentials", "/admin/hoj", "/admin/codex", "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
+		case "/admin/credentials", "/admin/hoj", "/admin/codex", "/admin/codex-login", "/admin/codex-login/status", "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
 			if r.URL.Path == "/metrics" {
 				if opts.LocalOnly {
 					if !loopbackHost(r.Host) {
@@ -192,7 +211,29 @@ func New(opts Options) http.Handler {
 					}
 				}
 			}
-			if r.URL.Path == "/admin/credentials" || r.URL.Path == "/admin/hoj" || r.URL.Path == "/admin/codex" || r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {
+			if r.URL.Path == "/admin/codex-login/status" {
+				if !checkGET(w, r) {
+					return
+				}
+				if !hasLoginManager(opts.CodexLogin) {
+					http.Error(w, "Codex login runtime is not configured.", http.StatusServiceUnavailable)
+					return
+				}
+				status, err := opts.CodexLogin.Status(r.Context())
+				if err != nil {
+					http.Error(w, "Codex login status unavailable.", http.StatusServiceUnavailable)
+					return
+				}
+				page, err := loadControls(r, opts)
+				if err != nil {
+					http.Error(w, "Codex login status unavailable.", http.StatusServiceUnavailable)
+					return
+				}
+				page.Codex.Login = status
+				render(w, "dashboard", dashboardPage{Snapshot: Snapshot{}, Controls: page})
+				return
+			}
+			if r.URL.Path == "/admin/credentials" || r.URL.Path == "/admin/hoj" || r.URL.Path == "/admin/codex" || r.URL.Path == "/admin/codex-login" || r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {
 				if opts.Operator == nil || (r.URL.Path == "/admin/hoj" && opts.ValidateHOJ == nil) {
 					http.NotFound(w, r)
 					return
@@ -234,9 +275,10 @@ func New(opts Options) http.Handler {
 
 type dashboardPage struct {
 	Snapshot
-	Logo     template.URL
-	CSS      template.CSS
-	Controls *controls
+	Logo             template.URL
+	CSS              template.CSS
+	Controls         *controls
+	CodexLoginStatus codexlogin.Status
 }
 
 func render(w http.ResponseWriter, name string, data any) {
