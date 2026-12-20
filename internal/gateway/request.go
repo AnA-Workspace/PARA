@@ -31,6 +31,7 @@ type chatRequest struct {
 	fields                  map[string]any
 	output                  int
 	estimate                int
+	formatBytes             int
 	tools, jsonMode, stream bool
 }
 
@@ -125,6 +126,7 @@ func parseChat(raw []byte) (chatRequest, bool) {
 				return req, false
 			}
 			req.jsonMode = true
+			req.formatBytes = len(raw)
 			req.fields[field] = raw
 		case "stream_options":
 			options, ok := object(raw)
@@ -234,6 +236,15 @@ func (r chatRequest) requiredCapabilities() catalog.Capabilities {
 	return catalog.Capabilities{
 		Tools: r.tools, ToolsStream: r.tools && r.stream,
 		JSONMode: r.jsonMode, JSONModeStream: r.jsonMode && r.stream,
+	}
+}
+
+func (r chatRequest) requirements() catalog.Requirements {
+	return catalog.Requirements{
+		Capabilities: r.requiredCapabilities(),
+		// Keep quota accounting unchanged. Include the response-format envelope
+		// in the context estimate as well as input, template overhead and output.
+		ContextTokens: r.estimate + r.formatBytes,
 	}
 }
 

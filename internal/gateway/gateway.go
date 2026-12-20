@@ -54,7 +54,7 @@ type gateway struct {
 // candidateRegistry owns discovery and request eligibility; routeSelector only
 // orders already-eligible candidates for dispatch.
 type candidateRegistry interface {
-	EligibleCandidates(model string, required catalog.Capabilities, now time.Time) ([]catalog.Candidate, bool)
+	EligibleCandidates(model string, required catalog.Requirements, now time.Time) catalog.Eligibility
 }
 
 type routeSelector interface {
@@ -149,7 +149,13 @@ func (g *gateway) models(w http.ResponseWriter, _ *http.Request) {
 	}
 	data := []model{}
 	now := time.Now()
-	candidates, _ := g.config.EligibleCandidates(catalog.Auto, catalog.Capabilities{}, now)
+	candidates := g.config.EligibleCandidates(catalog.Auto, catalog.Requirements{}, now).Candidates
+	mergeFeatures := func(dst *catalog.Capabilities, features catalog.Capabilities) {
+		dst.Tools = dst.Tools || features.Tools
+		dst.ToolsStream = dst.ToolsStream || features.ToolsStream
+		dst.JSONMode = dst.JSONMode || features.JSONMode
+		dst.JSONModeStream = dst.JSONModeStream || features.JSONModeStream
+	}
 	for _, candidate := range candidates {
 		if g.isDisabled(candidate.Provider) {
 			continue
@@ -159,11 +165,20 @@ func (g *gateway) models(w http.ResponseWriter, _ *http.Request) {
 		}
 		features := candidate.Capabilities(now)
 		data = append(data, model{ID: candidate.ID(), Object: "model", Owner: candidate.Provider, Capabilities: features})
-		f := &data[0].Capabilities
-		f.Tools = f.Tools || features.Tools
-		f.ToolsStream = f.ToolsStream || features.ToolsStream
-		f.JSONMode = f.JSONMode || features.JSONMode
-		f.JSONModeStream = f.JSONModeStream || features.JSONModeStream
+		mergeFeatures(&data[0].Capabilities, features)
+	}
+	for id := range g.config.Aliases() {
+		alias := model{ID: id, Object: "model", Owner: "para"}
+		available := false
+		for _, candidate := range g.config.EligibleCandidates(id, catalog.Requirements{}, now).Candidates {
+			if !g.isDisabled(candidate.Provider) {
+				available = true
+				mergeFeatures(&alias.Capabilities, candidate.Capabilities(now))
+			}
+		}
+		if available {
+			data = append(data, alias)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
@@ -218,17 +233,25 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), RequestTimeout)
 	defer cancel()
-	candidates, available := g.registry.EligibleCandidates(req.model, req.requiredCapabilities(), time.Now())
-	if req.model != catalog.Auto && !available {
+	strategy, alias := g.config.AliasStrategy(req.model)
+	result := g.registry.EligibleCandidates(req.model, req.requirements(), time.Now())
+	candidates := result.Candidates
+	if req.model != catalog.Auto && !alias && !result.Available {
 		writeError(w, http.StatusNotFound, "model_not_found", "The requested model is unavailable.", nil)
 		return
 	}
-	if len(candidates) == 0 && (req.tools || req.jsonMode) {
-		writeError(w, http.StatusBadRequest, "unsupported_capability", "요청한 기능과 스트리밍 모드를 지원하는 검증된 경로가 없습니다.", nil)
+	if len(candidates) == 0 && (result.Available || !alias && (req.tools || req.jsonMode)) {
+		message := "요청한 기능과 스트리밍 모드를 지원하는 검증된 경로가 없습니다."
+		if !req.tools && !req.jsonMode {
+			message = "요청한 컨텍스트 크기를 지원하는 검증된 경로가 없습니다."
+		}
+		writeError(w, http.StatusBadRequest, "unsupported_capability", message, nil)
 		return
 	}
 	if req.model == catalog.Auto {
 		g.selector.Select(candidates, g.strategy(ctx))
+	} else if alias {
+		g.selector.Select(candidates, strategy)
 	}
 
 	var summaries []routeSummary

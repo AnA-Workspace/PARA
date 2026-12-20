@@ -50,13 +50,13 @@ type Config struct {
 	Strategy       string
 	routes         []Candidate
 	review         []Review
+	aliases        []string
+	byAlias        map[string]resolvedRoute
 }
 
-// Candidates returns a copy in provider/model declaration order, or at most
-// one exact pinned match. Recheck freshness even on long-running servers.
+// Candidates returns a fresh copy in route declaration order.
 func (c *Config) Candidates(id string) []Candidate {
-	matches, _ := c.EligibleCandidates(id, Capabilities{}, time.Now())
-	return matches
+	return c.EligibleCandidates(id, Requirements{}, time.Now()).Candidates
 }
 
 // Verified reports whether the model's free-policy attestation is still current.
@@ -77,6 +77,11 @@ func (c *Config) Models() []string {
 		}
 		ids = append(ids, r.ID())
 	}
+	for _, id := range c.aliases {
+		if len(c.Candidates(id)) > 0 {
+			ids = append(ids, id)
+		}
+	}
 	return ids
 }
 
@@ -89,7 +94,9 @@ type File struct {
 		DBPath string `yaml:"db_path"`
 		KeyEnv string `yaml:"api_key_env"`
 	}
-	Providers []provider
+	Providers     []provider
+	LogicalModels []logicalModel `yaml:"logical_models"`
+	Routes        []customRoute
 }
 
 type provider struct {
@@ -217,7 +224,7 @@ func (cfg *File) resolve(hoj *HOJSettings, now time.Time, audit, strictHOJ bool)
 	}
 	c.hojKeyEnv = "HOJ_API_KEY"
 	for i, p := range providers {
-		if seen[p.ID] || !adapter.Registered(p.ID) || !envName.MatchString(p.KeyEnv) {
+		if seen[p.ID] || !v1FreeCloudProvider(p.ID) || !adapter.Registered(p.ID) || !envName.MatchString(p.KeyEnv) {
 			return nil, fmt.Errorf("provider %d: invalid or duplicate provider or invalid api_key_env", i+1)
 		}
 		seen[p.ID] = true
@@ -257,8 +264,22 @@ func (cfg *File) resolve(hoj *HOJSettings, now time.Time, audit, strictHOJ bool)
 			return nil, err
 		}
 	}
+	if err := c.addAliases(cfg.LogicalModels, cfg.Routes); err != nil {
+		return nil, err
+	}
 	c.hojKeyPresent = strings.TrimSpace(cfg.providerKey("hoj", c.hojKeyEnv)) != ""
 	return c, nil
+}
+
+// This resolver only accepts the existing verified-free cloud adapters. Registering
+// a transport alone must never admit it into V1 authorization or free/auto.
+func v1FreeCloudProvider(id string) bool {
+	switch id {
+	case "groq", "openrouter", "gemini", "hoj":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Config) addModels(p provider, key string, limits Limits, now time.Time, audit, allowExpired bool) error {
@@ -283,7 +304,10 @@ func (c *Config) addModels(p provider, key string, limits Limits, now time.Time,
 			return fmt.Errorf("%s model %d: streaming requires the corresponding base capability", p.ID, i+1)
 		}
 		r.featuresVerified = evidenceDate(p.ID, f.Evidence, f.VerifiedAt, r.features != (Capabilities{}))
-		review := Review{Provider: p.ID, Model: m.ID, Group: p.Group, Limits: limits, Status: "ready", freeDate: date, featureDate: r.featuresVerified, features: r.features}
+		if m.ContextTokens < 0 {
+			return fmt.Errorf("%s model %d: context_tokens must be non-negative", p.ID, i+1)
+		}
+		review := Review{Provider: p.ID, Model: m.ID, Group: p.Group, Limits: limits, Status: "ready", freeDate: date, featureDate: r.featuresVerified, features: r.features, contextTokens: int(m.ContextTokens)}
 		switch m.DataUse {
 		case "no_train":
 		case "", "unknown", "may_train":
