@@ -215,6 +215,10 @@ func New(opts Options) http.Handler {
 				if !checkGET(w, r) {
 					return
 				}
+				if opts.Operator == nil {
+					http.NotFound(w, r)
+					return
+				}
 				if !hasLoginManager(opts.CodexLogin) {
 					http.Error(w, "Codex login runtime is not configured.", http.StatusServiceUnavailable)
 					return
@@ -230,7 +234,7 @@ func New(opts Options) http.Handler {
 					return
 				}
 				page.Codex.Login = status
-				render(w, "dashboard", dashboardPage{Snapshot: Snapshot{}, Controls: page})
+				render(w, "dashboard", dashboardPage{Controls: page, Logo: logo, CSS: template.CSS(dashboardCSS)})
 				return
 			}
 			if r.URL.Path == "/admin/credentials" || r.URL.Path == "/admin/hoj" || r.URL.Path == "/admin/codex" || r.URL.Path == "/admin/codex-login" || r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {

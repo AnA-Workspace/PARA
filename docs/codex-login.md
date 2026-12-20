@@ -42,10 +42,10 @@ runtime to terminate pending login. Close is idempotent, kills and reaps the
 owned process; concurrent Close waits at most the active operation's RPC timeout.
 Shutdown wiring must call Close. This package starts no inference/agent threads.
 
-Browser flow callbacks are hosted by app-server on the server's localhost, not
-by PARA's HTTP port. Remote browser users need an appropriate localhost tunnel;
-use device-code flow when callback forwarding is unavailable. Device login may
-require workspace enablement. Neither flow bypasses account or workspace policy.
+Use device-code login for LAN and Docker deployments. Browser login requires
+the browser to reach the official app-server loopback callback. The dashboard's
+published host and port do not change that callback. Device login may require
+workspace enablement. Neither flow bypasses account or workspace policy.
 
 ## Actual use and limits
 
