@@ -90,9 +90,10 @@ type File struct {
 	Version     yaml.Node
 	Routing     struct{ Strategy string }
 	Server      struct {
-		Listen string
-		DBPath string `yaml:"db_path"`
-		KeyEnv string `yaml:"api_key_env"`
+		Listen      string
+		AdminListen yaml.Node `yaml:"admin_listen"`
+		DBPath      string    `yaml:"db_path"`
+		KeyEnv      string    `yaml:"api_key_env"`
 	}
 	Providers     []provider
 	LogicalModels []logicalModel `yaml:"logical_models"`
@@ -181,6 +182,12 @@ func Read(path string) (*File, error) {
 	if _, err := netip.ParseAddrPort(cfg.Listen()); err != nil {
 		return nil, errors.New("server.listen requires IP:port")
 	}
+	if node := cfg.Server.AdminListen; node.Kind != 0 {
+		addr, err := netip.ParseAddrPort(node.Value)
+		if node.Kind != yaml.ScalarNode || node.ShortTag() != "!!str" || err != nil || !addr.Addr().IsLoopback() || addr.Addr().Zone() != "" {
+			return nil, errors.New("server.admin_listen requires a loopback IP:port")
+		}
+	}
 	if path := cfg.Server.DBPath; strings.TrimSpace(path) == "" || path == ":memory:" || strings.ContainsAny(path, "?#\x00") || strings.HasPrefix(path, "file:") {
 		return nil, errors.New("server.db_path requires a persistent file path")
 	}
@@ -193,6 +200,8 @@ func (cfg *File) Listen() string {
 	}
 	return cfg.Server.Listen
 }
+
+func (cfg *File) AdminListen() string { return cfg.Server.AdminListen.Value }
 
 func (cfg *File) ExplicitLoopback() bool {
 	addr, err := netip.ParseAddrPort(cfg.Server.Listen)

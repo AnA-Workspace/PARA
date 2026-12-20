@@ -242,3 +242,43 @@ func TestOfflineReviewAndCapabilityExpiry(t *testing.T) {
 		t.Fatal("review contained unsanitized values")
 	}
 }
+
+func TestAdminListenConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, field, want string
+		invalid           bool
+	}{
+		{name: "omitted"},
+		{name: "IPv4", field: "admin_listen: 127.0.0.1:8081", want: "127.0.0.1:8081"},
+		{name: "IPv6", field: `admin_listen: "[::1]:8081"`, want: "[::1]:8081"},
+		{name: "hostname", field: "admin_listen: localhost:8081", invalid: true},
+		{name: "wildcard IPv4", field: "admin_listen: 0.0.0.0:8081", invalid: true},
+		{name: "wildcard IPv6", field: `admin_listen: "[::]:8081"`, invalid: true},
+		{name: "non-loopback", field: "admin_listen: 192.0.2.1:8081", invalid: true},
+		{name: "no port", field: "admin_listen: 127.0.0.1", invalid: true},
+		{name: "URL", field: "admin_listen: http://127.0.0.1:8081", invalid: true},
+		{name: "empty", field: `admin_listen: ""`, invalid: true},
+		{name: "null", field: "admin_listen: null", invalid: true},
+		{name: "object", field: "admin_listen: {}", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte("version: 1\nserver:\n  db_path: test.db\n  api_key_env: SERVER_KEY\n  "+tc.field+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Read(path)
+			if tc.invalid {
+				if err == nil || !strings.Contains(err.Error(), "server.admin_listen") {
+					t.Fatalf("expected invalid admin_listen; got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AdminListen() != tc.want || cfg.Listen() != "127.0.0.1:8080" {
+				t.Fatalf("unexpected listeners: %q and %q", cfg.Listen(), cfg.AdminListen())
+			}
+		})
+	}
+}

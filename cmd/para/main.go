@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,7 +33,9 @@ func main() {
 	codexExecutable := flag.String("codex-executable", os.Getenv("PARA_CODEX_EXECUTABLE"), "absolute path to the official Codex executable for dashboard sign-in")
 	flag.Parse()
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if err := run(*configPath, serverOptions{localAdmin: *localAdmin, disableCodex: !*codexGateway, codexExecutable: *codexExecutable}, logger); err != nil {
+	stopped, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(stopped, *configPath, serverOptions{localAdmin: *localAdmin, disableCodex: !*codexGateway, codexExecutable: *codexExecutable}, logger); err != nil {
 		logger.Error(err.Error())
 		os.Exit(1)
 	}
@@ -45,22 +48,78 @@ type serverOptions struct {
 	codexExecutable string
 }
 
-func run(configPath string, opts serverOptions, logger *slog.Logger) error {
+func run(stopped context.Context, configPath string, opts serverOptions, logger *slog.Logger) error {
 	config, err := catalog.Read(configPath)
 	if err != nil {
 		return err
 	}
-	handler, closeStores, err := openHandler(config, os.Getenv("PARA_ADMIN_KEY"), opts, logger)
+	public, err := net.Listen("tcp", config.Listen())
+	if err != nil {
+		return errors.New("cannot listen on configured gateway address")
+	}
+	defer public.Close()
+
+	var management net.Listener
+	if addr := config.AdminListen(); addr != "" {
+		management, err = net.Listen("tcp", addr)
+		if err != nil {
+			return errors.New("cannot listen on configured management address")
+		}
+		defer management.Close()
+		// The dashboard must advertise the inference port, including an assigned port.
+		if config.ExplicitLoopback() {
+			config.Server.Listen = public.Addr().String()
+		}
+	}
+	handlers, closeStores, err := openHandlers(config, os.Getenv("PARA_ADMIN_KEY"), opts, logger)
 	if err != nil {
 		return err
 	}
 	defer closeStores()
 
-	listener, err := net.Listen("tcp", config.Listen())
-	if err != nil {
-		return errors.New("cannot listen on configured address")
+	results := make(chan error, 2)
+	start := func(name string, listener net.Listener, handler http.Handler) *http.Server {
+		server := newServer(handler)
+		logger.Info(name+" listening", "address", listener.Addr().String())
+		go func() {
+			if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+				results <- errors.New(name + " server failed")
+				return
+			}
+			results <- nil
+		}()
+		return server
 	}
-	server := &http.Server{
+	servers := []*http.Server{start("gateway", public, handlers.public)}
+	if management != nil {
+		servers = append(servers, start("management", management, handlers.management))
+	}
+	var serveErr error
+	remaining := len(servers)
+	select {
+	case <-stopped.Done():
+	case serveErr = <-results:
+		remaining--
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), servers[0].WriteTimeout)
+	defer cancel()
+	var drained sync.WaitGroup
+	for _, server := range servers {
+		drained.Go(func() {
+			if server.Shutdown(ctx) != nil {
+				server.Close()
+			}
+		})
+	}
+	drained.Wait()
+	for range remaining {
+		serveErr = errors.Join(serveErr, <-results)
+	}
+	return serveErr
+}
+
+func newServer(handler http.Handler) *http.Server {
+	return &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -69,55 +128,34 @@ func run(configPath string, opts serverOptions, logger *slog.Logger) error {
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          log.New(io.Discard, "", 0),
 	}
-	stopped, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		<-stopped.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), server.WriteTimeout)
-		defer cancel()
-		if server.Shutdown(ctx) != nil {
-			server.Close()
-		}
-	}()
-	logger.Info("gateway listening", "address", listener.Addr().String())
-	err = server.Serve(listener)
-	if !errors.Is(err, http.ErrServerClosed) {
-		stop()
-		<-drained
-		return errors.New("gateway server failed")
-	}
-	<-drained
-	return nil
 }
 
-func openHandler(config *catalog.File, adminKey string, opts serverOptions, logger *slog.Logger) (http.Handler, func(), error) {
+func openHandlers(config *catalog.File, adminKey string, opts serverOptions, logger *slog.Logger) (listenerHandlers, func(), error) {
 	loopback := config.ExplicitLoopback()
 	state, err := operator.Open(config.Server.DBPath + ".operator.db")
 	if err != nil {
-		return nil, nil, errors.New("cannot open operator database")
+		return listenerHandlers{}, nil, errors.New("cannot open operator database")
 	}
 	hoj, err := state.HOJ(context.Background())
 	if err != nil {
 		state.Close()
-		return nil, nil, errors.New("cannot load saved HOJ settings")
+		return listenerHandlers{}, nil, errors.New("cannot load saved HOJ settings")
 	}
 	credentials, err := state.Credentials(context.Background())
 	if err != nil {
 		state.Close()
-		return nil, nil, errors.New("cannot load provider credentials")
+		return listenerHandlers{}, nil, errors.New("cannot load provider credentials")
 	}
 	config = config.WithCredentials(credentials)
 	cfg, err := config.Resolve(hoj)
 	if err != nil {
 		state.Close()
-		return nil, nil, err
+		return listenerHandlers{}, nil, err
 	}
 	store, err := quota.Open(cfg.DBPath)
 	if err != nil {
 		state.Close()
-		return nil, nil, errors.New("cannot open quota database")
+		return listenerHandlers{}, nil, errors.New("cannot open quota database")
 	}
 	api := gateway.NewWithOperator(cfg, store, logger, state)
 	var login *codexlogin.Manager
@@ -126,7 +164,7 @@ func openHandler(config *catalog.File, adminKey string, opts serverOptions, logg
 		if err != nil {
 			state.Close()
 			store.Close()
-			return nil, nil, errors.New("cannot initialize configured Codex login runtime")
+			return listenerHandlers{}, nil, errors.New("cannot initialize configured Codex login runtime")
 		}
 	}
 	var codexAPI http.Handler
@@ -146,7 +184,7 @@ func openHandler(config *catalog.File, adminKey string, opts serverOptions, logg
 			upstream.ServeHTTP(w, r)
 		})
 	}
-	handler := routes(api, store, admin.Options{
+	handlers := routes(api, store, admin.Options{
 		Key: adminKey, LocalOnly: opts.localAdmin, Operator: state, DefaultStrategy: cfg.Strategy,
 		CredentialProviders: config.CredentialProviders(), EffectiveCredentials: credentials,
 		ValidateCredentials: func(values map[string]string) error {
@@ -158,8 +196,8 @@ func openHandler(config *catalog.File, adminKey string, opts serverOptions, logg
 			return err
 		}, Catalog: cfg, ValidateHOJ: config.ValidateHOJ,
 		Codex: admin.CodexOptions{Listen: cfg.Listen, ExplicitLoopback: loopback, DisabledByFlag: opts.disableCodex}, CodexLogin: login,
-	}, codexAPI)
-	return handler, func() {
+	}, codexAPI, config.AdminListen() != "")
+	return handlers, func() {
 		if login != nil {
 			login.Close()
 		}

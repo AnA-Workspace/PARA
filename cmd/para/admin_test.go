@@ -34,6 +34,11 @@ type mockTransport func(*http.Request) (*http.Response, error)
 
 func (f mockTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func openHandler(config *catalog.File, adminKey string, opts serverOptions, logger *slog.Logger) (http.Handler, func(), error) {
+	handlers, closeStores, err := openHandlers(config, adminKey, opts, logger)
+	return handlers.public, closeStores, err
+}
+
 func testCatalog(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
