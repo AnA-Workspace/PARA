@@ -11,23 +11,47 @@ import (
 	"para/internal/quota"
 )
 
-func routes(api gateway.Handler, store *quota.Store, opts admin.Options, codexAPI http.Handler) http.Handler {
+type listenerHandlers struct {
+	public, management http.Handler
+}
+
+func routes(api gateway.Handler, store *quota.Store, opts admin.Options, codexAPI http.Handler, separateAdmin bool) listenerHandlers {
 	opts.LogoSVG = []byte(assets.LogoSVG)
 	opts.Source = admin.SnapshotFunc(func(ctx context.Context) (admin.Snapshot, error) {
 		return operatorSnapshot(ctx, api.Snapshot(), store)
 	})
 	operator := admin.New(opts)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	public := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if codexAPI != nil && strings.HasPrefix(r.URL.Path, "/codex/") {
 			codexAPI.ServeHTTP(w, r)
 			return
 		}
-		if path := r.URL.Path; path == "/admin" || path == "/metrics" || path == "/healthz" || strings.HasPrefix(path, "/admin/") {
+		path := r.URL.Path
+		if path == "/healthz" || (!separateAdmin && (path == "/admin" || path == "/metrics" || strings.HasPrefix(path, "/admin/"))) {
 			operator.ServeHTTP(w, r)
+			return
+		}
+		if separateAdmin && !strings.HasPrefix(path, "/v1/") {
+			http.NotFound(w, r)
 			return
 		}
 		api.ServeHTTP(w, r)
 	})
+	handlers := listenerHandlers{public: public}
+	if separateAdmin {
+		handlers.management = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !admin.LoopbackHost(r.Host) {
+				http.Error(w, "루프백 주소로 접속하세요.", http.StatusForbidden)
+				return
+			}
+			if r.URL.Path == "/admin/routes/preview" {
+				api.ServeHTTP(w, r)
+				return
+			}
+			operator.ServeHTTP(w, r)
+		})
+	}
+	return handlers
 }
 
 func operatorSnapshot(ctx context.Context, state gateway.Snapshot, store *quota.Store) (admin.Snapshot, error) {

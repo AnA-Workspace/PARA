@@ -192,7 +192,7 @@ func New(opts Options) http.Handler {
 		case "/admin/credentials", "/admin/hoj", "/admin/codex", "/admin/codex-login", "/admin/codex-login/status", "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
 			if r.URL.Path == "/metrics" {
 				if opts.LocalOnly {
-					if !loopbackHost(r.Host) {
+					if !LoopbackHost(r.Host) {
 						http.Error(w, "루프백 주소로 접속하세요.", http.StatusForbidden)
 						return
 					}
@@ -295,8 +295,8 @@ func render(w http.ResponseWriter, name string, data any) {
 	fmt.Fprint(w, page.String())
 }
 
-// Check the actual HTTP Host in local mode, not proxy-supplied headers.
-func loopbackHost(host string) bool {
+// LoopbackHost checks the HTTP Host without consulting proxy-supplied headers.
+func LoopbackHost(host string) bool {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {

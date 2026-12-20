@@ -29,6 +29,23 @@ Codex CLI를 ChatGPT 로그인으로 연결하려면 [로컬 Codex 게이트웨�
 - `GET /metrics`는 별도의 `PARA_ADMIN_KEY` Basic 인증을 쓰는 Prometheus 텍스트 엔드포인트다. 모델·공급자 수와 인증된 채팅 요청·성공·실패·업스트림 시도 누계를 제공한다. 누계와 서킷 상태는 프로세스 재시작 시 초기화되며, SQLite 사용량과 쿨다운은 유지된다.
 - `PARA_ADMIN_KEY`가 비어 있으면 메트릭만 비활성화된다. 관리 화면은 LAN HTTP에서도 로그인 없이 사용할 수 있다. API 호출에는 여전히 Bearer 키가 필요하다. `-local-admin`은 기존 로컬 메트릭 호환용이며 관리 화면에 필요하지 않다.
 
+### 관리 포트 분리 (선택)
+
+기존 YAML v1의 `server` 항목에 `admin_listen`을 추가하면 관리 포트가 분리된다.
+
+```yaml
+server:
+  listen: 0.0.0.0:8080
+  admin_listen: 127.0.0.1:8081
+  db_path: para.db
+  api_key_env: PARA_API_KEY
+```
+
+- 관리 포트에서만 `/admin/`, 관리 API, `/metrics`, `POST /admin/routes/preview`를 사용할 수 있다. 미리보기는 PARA 호출 키를 `Authorization: Bearer`로 요구하며, 관리 폼의 같은 출처 검사와 메트릭 인증은 유지된다.
+- 추론 포트에는 `/v1`, `/healthz`와 기존 조건을 충족할 때만 `/codex/`가 남는다. Codex 전달은 계속 `server.listen`에 루프백 IP를 명시한 경우에만 가능하다. 관리 포트에는 추론과 Codex 전달이 없다.
+- `admin_listen`은 루프백 IP와 포트만 허용한다(IPv6 예: `"[::1]:8081"`). 빈 값, 호스트명, 루프백이 아닌 주소, 두 포트 중 하나의 바인딩 실패는 시작 오류다. 항목을 생략하면 기존 단일 포트 동작을 유지한다.
+- 관리 화면은 로그인 없이 로컬 운영자가 사용한다. 브라우저에서 `http://127.0.0.1:8081/admin/`을 열고, 관리 포트를 공개 프록시로 노출하지 않는다. 이 설정은 유료 라우팅을 활성화하지 않는다.
+
 ## 무료 모델 등록
 
 1. 공급자의 공식 문서에서 모델의 텍스트 채팅 지원, 무료 한도, 리셋 시각, 데이터 처리 조건을 확인한다. 공급자 계정에서 유료 전환이 차단된 것을 직접 확인한 뒤에만 `enabled`와 `no_paid_overflow`를 켠다. PARA는 계정의 결제 상태를 조회할 수 없다.
