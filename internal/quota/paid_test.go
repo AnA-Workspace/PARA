@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"errors"
+	"math"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -39,6 +40,61 @@ func TestPriceFailClosedRoundingAndExpiry(t *testing.T) {
 	}
 	if _, e := p.Cost(1, 0, "USD", p.ExpiresAt); !errors.Is(e, ErrPaidDenied) {
 		t.Fatal(e)
+	}
+	for _, tc := range []struct{ in, out, inRate, outRate int64 }{
+		{math.MaxInt64, 0, 2, 0},
+		{0, math.MaxInt64, 0, 2},
+		{math.MaxInt64, math.MaxInt64, 1, 1},
+	} {
+		p.InputMicrosPerMillion, p.OutputMicrosPerMillion = tc.inRate, tc.outRate
+		if _, e := p.Cost(tc.in, tc.out, "USD", now); !errors.Is(e, ErrPaidDenied) {
+			t.Fatalf("overflow accepted for %+v: %v", tc, e)
+		}
+	}
+}
+
+func TestSettledOverageBlocksFurtherReservations(t *testing.T) {
+	p, _ := paidFixture(t)
+	ctx := context.Background()
+	scope := PaidScope{"p", "k", "a"}
+	for typ, id := range map[string]string{"project": "p", "api_key": "k", "provider_account": "a"} {
+		if err := p.SetBudget(ctx, typ, id, "USD", 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.ReservePaid(ctx, "over", scope, "USD", 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Settle(ctx, "over", 11); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ReservePaid(ctx, "blocked", scope, "USD", 0); !errors.Is(err, ErrPaidDenied) {
+		t.Fatalf("settled overage must block even zero-cost reservations: %v", err)
+	}
+}
+
+func TestPaidBudgetAggregationOverflowFailsClosed(t *testing.T) {
+	p, _ := paidFixture(t)
+	ctx := context.Background()
+	scope := PaidScope{"p", "k", "a"}
+	for typ, id := range map[string]string{"project": "p", "api_key": "k", "provider_account": "a"} {
+		if err := p.SetBudget(ctx, typ, id, "USD", math.MaxInt64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range []struct {
+		id     string
+		actual int64
+	}{{"large", math.MaxInt64}, {"small", 1}} {
+		if err := p.ReservePaid(ctx, item.id, scope, "USD", 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Settle(ctx, item.id, item.actual); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.ReservePaid(ctx, "next", scope, "USD", 1); !errors.Is(err, ErrPaidDenied) {
+		t.Fatalf("overflowed aggregate must deny: %v", err)
 	}
 }
 func TestPaidConcurrentLastBudgetAndSettlement(t *testing.T) {

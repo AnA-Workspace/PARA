@@ -29,8 +29,11 @@ func (p Price) Cost(input, output int64, currency string, now time.Time) (int64,
 	if p.Version != 1 || p.Currency == "" || currency != p.Currency || input < 0 || output < 0 || p.InputMicrosPerMillion < 0 || p.OutputMicrosPerMillion < 0 || p.MinimumMicros < 0 || !now.Before(p.ExpiresAt) || now.Before(p.EffectiveAt) || !p.ExpiresAt.After(p.EffectiveAt) {
 		return 0, ErrPaidDenied
 	}
+	if input != 0 && p.InputMicrosPerMillion > math.MaxInt64/input || output != 0 && p.OutputMicrosPerMillion > math.MaxInt64/output {
+		return 0, ErrPaidDenied
+	}
 	a, b := input*p.InputMicrosPerMillion, output*p.OutputMicrosPerMillion
-	if input != 0 && a/input != p.InputMicrosPerMillion || output != 0 && b/output != p.OutputMicrosPerMillion || a > math.MaxInt64-b {
+	if a > math.MaxInt64-b {
 		return 0, ErrPaidDenied
 	}
 	n := a + b
@@ -111,7 +114,29 @@ func (s *PaidStore) ReservePaid(ctx context.Context, attempt string, scope PaidS
 			return ErrPaidDenied
 		}
 		var used int64
-		if err = tx.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN status IN ('pending','uncertain') THEN reserved_micros WHEN status='settled' THEN actual_micros ELSE 0 END),0) FROM paid_attempt WHERE attempt_id<>? AND currency=? AND ((?='project' AND project_id=?) OR (?='api_key' AND api_key_id=?) OR (?='provider_account' AND account_id=?))`, attempt, currency, item.typ, item.id, item.typ, item.id, item.typ, item.id).Scan(&used); err != nil {
+		// Sum in Go with a checked bound: SQLite integer SUM can overflow and
+		// turn a fail-closed budget decision into a database error.
+		rows, queryErr := tx.QueryContext(ctx, `SELECT CASE WHEN status IN ('pending','uncertain') THEN reserved_micros WHEN status='settled' THEN actual_micros ELSE 0 END FROM paid_attempt WHERE attempt_id<>? AND currency=? AND ((?='project' AND project_id=?) OR (?='api_key' AND api_key_id=?) OR (?='provider_account' AND account_id=?))`, attempt, currency, item.typ, item.id, item.typ, item.id, item.typ, item.id)
+		if queryErr != nil {
+			return queryErr
+		}
+		for rows.Next() {
+			var value int64
+			if err = rows.Scan(&value); err != nil {
+				rows.Close()
+				return err
+			}
+			if value < 0 || used > math.MaxInt64-value {
+				rows.Close()
+				return ErrPaidDenied
+			}
+			used += value
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err = rows.Close(); err != nil {
 			return err
 		}
 		if used < 0 || used > limit || amount > limit-used {

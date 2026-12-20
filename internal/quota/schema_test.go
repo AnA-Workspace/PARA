@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -138,6 +139,48 @@ func TestMigrateRollsBack(t *testing.T) {
 	var count int
 	if err := raw.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name='quota_bucket'`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("first index was not rolled back: %d objects, error %v", count, err)
+	}
+}
+
+func TestPaidSchemaMigrationReopenAndInterruptedRollback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.db")
+	raw := openRaw(t, path)
+	execSQL(t, raw, legacyDDL)
+	execSQL(t, raw, `PRAGMA user_version=1`)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := Migrate(ctx, path); err == nil {
+		t.Fatal("canceled migration unexpectedly succeeded")
+	}
+	checkVersion(t, raw, 1)
+	var paidTables int
+	if err := raw.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name IN ('paid_budget','paid_attempt')`).Scan(&paidTables); err != nil || paidTables != 0 {
+		t.Fatalf("interrupted migration left paid tables: %d, %v", paidTables, err)
+	}
+	if err := Migrate(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	checkVersion(t, raw, SchemaVersion)
+	if err := Migrate(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	q, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	paid, err := OpenPaid(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer paid.Close()
+	for typ, id := range map[string]string{"project": "p", "api_key": "k", "provider_account": "a"} {
+		if err := paid.SetBudget(t.Context(), typ, id, "USD", 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := paid.ReservePaid(t.Context(), "reopen", PaidScope{"p", "k", "a"}, "USD", 2); err != nil {
+		t.Fatal(err)
 	}
 }
 
