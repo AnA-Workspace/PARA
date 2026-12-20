@@ -12,7 +12,7 @@ import (
 )
 
 // SchemaVersion is the supported PRAGMA user_version of a quota database.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // Migrate upgrades an existing legacy quota file without changing usage or
 // cooldown rows. It is safe to repeat and never creates a missing database.
@@ -62,7 +62,7 @@ func migrate(ctx context.Context, db *sql.DB, create bool) error {
 	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version != 0 && version != SchemaVersion {
+	if version != 0 && version != 1 && version != SchemaVersion {
 		return fmt.Errorf("unsupported quota schema version %d (supported: %d)", version, SchemaVersion)
 	}
 	if create && version == 0 {
@@ -106,7 +106,13 @@ func migrate(ctx context.Context, db *sql.DB, create bool) error {
  CREATE INDEX IF NOT EXISTS quota_time ON quota_usage(at_ns);`); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion)); err != nil {
+	}
+	if version < 2 {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE paid_budget (scope_type TEXT NOT NULL, scope_id TEXT NOT NULL, currency TEXT NOT NULL, limit_micros INTEGER NOT NULL CHECK(limit_micros>=0), PRIMARY KEY(scope_type,scope_id));
+ CREATE TABLE paid_attempt (attempt_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, api_key_id TEXT NOT NULL, account_id TEXT NOT NULL, currency TEXT NOT NULL, reserved_micros INTEGER NOT NULL, actual_micros INTEGER, status TEXT NOT NULL CHECK(status IN ('pending','uncertain','settled','refunded')), created_ns INTEGER NOT NULL);`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
 			return err
 		}
 	}
