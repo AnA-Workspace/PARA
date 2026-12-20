@@ -14,9 +14,19 @@ type Capabilities struct {
 	JSONModeStream bool `json:"json_mode_stream"`
 }
 
+// Supports reports whether all requested features are present.
+func (c Capabilities) Supports(required Capabilities) bool {
+	return (!required.Tools || c.Tools) && (!required.ToolsStream || c.ToolsStream) &&
+		(!required.JSONMode || c.JSONMode) && (!required.JSONModeStream || c.JSONModeStream)
+}
+
 func (r Candidate) Capabilities(now time.Time) Capabilities {
-	if r.Verified(now) && current(r.featuresVerified, now) {
-		return r.features
+	return effectiveCapabilities(r.features, r.verified, r.featuresVerified, now)
+}
+
+func effectiveCapabilities(features Capabilities, freeDate, featureDate, now time.Time) Capabilities {
+	if current(freeDate, now) && current(featureDate, now) {
+		return features
 	}
 	return Capabilities{}
 }
@@ -30,6 +40,7 @@ type Review struct {
 	Capabilities                          Capabilities
 	freeDate, featureDate                 time.Time
 	features                              Capabilities
+	routeIndex                            int // 1-based index of the startup-eligible candidate; zero if excluded.
 }
 
 func evidenceDate(id, url, day string, asserted bool) time.Time {
@@ -71,9 +82,7 @@ func (c *Config) Revalidate(now time.Time) []Review {
 		}
 		if r.features != (Capabilities{}) {
 			r.FeatureEvidence, r.FeatureExpires = evidenceStatus(r.featureDate, now)
-			if current(r.freeDate, now) && current(r.featureDate, now) {
-				r.Capabilities = r.features
-			}
+			r.Capabilities = effectiveCapabilities(r.features, r.freeDate, r.featureDate, now)
 		}
 	}
 	return report

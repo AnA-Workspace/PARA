@@ -230,9 +230,11 @@ func object(raw []byte) (map[string]json.RawMessage, bool) {
 	return fields, err == io.EOF
 }
 
-func (r chatRequest) supported(c catalog.Capabilities) bool {
-	return (!r.tools || c.Tools && (!r.stream || c.ToolsStream)) &&
-		(!r.jsonMode || c.JSONMode && (!r.stream || c.JSONModeStream))
+func (r chatRequest) requiredCapabilities() catalog.Capabilities {
+	return catalog.Capabilities{
+		Tools: r.tools, ToolsStream: r.tools && r.stream,
+		JSONMode: r.jsonMode, JSONModeStream: r.jsonMode && r.stream,
+	}
 }
 
 func (r chatRequest) payload(id string) []byte {
