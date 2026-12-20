@@ -3,6 +3,7 @@ package operator
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,54 @@ import (
 	"sync"
 	"testing"
 )
+
+func TestOpenLegacyOperatorDatabase(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "quota.db.operator.db")
+	const token = "para_" + "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"
+	const id = "0123456789abcdef0123456789abcdef"
+	digest := sha256.Sum256([]byte(token))
+	// The initial operator schema (ef73d8b) predates provider, HOJ and Codex state.
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacy.Exec(`CREATE TABLE client_keys (
+ id TEXT NOT NULL PRIMARY KEY, label TEXT NOT NULL,
+ created_ns INTEGER NOT NULL, digest BLOB NOT NULL UNIQUE);
+ CREATE TABLE routing_override (
+ singleton INTEGER PRIMARY KEY CHECK (singleton=1), strategy TEXT NOT NULL);
+ INSERT INTO routing_override VALUES (1, 'fastest');`)
+	if err == nil {
+		_, err = legacy.Exec(`INSERT INTO client_keys VALUES (?, 'Legacy client', 123456789, ?)`, id, digest[:])
+	}
+	if closeErr := legacy.Close(); err != nil || closeErr != nil {
+		t.Fatalf("seed legacy operator DB: %v; close: %v", err, closeErr)
+	}
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if keys, err := store.ListKeys(ctx); err != nil || len(keys) != 1 || keys[0].ID != id || keys[0].Label != "Legacy client" || keys[0].CreatedAt.UnixNano() != 123456789 {
+		t.Fatalf("legacy key metadata: %v (%v)", keys, err)
+	}
+	if valid, err := store.Authenticate(ctx, token); err != nil || !valid {
+		t.Fatalf("legacy key rejected: %v", err)
+	}
+	if strategy, err := store.Strategy(ctx); err != nil || strategy != "fastest" {
+		t.Fatalf("legacy strategy: %q (%v)", strategy, err)
+	}
+	if enabled, saved, err := store.CodexPreference(ctx); err != nil || !enabled || saved {
+		t.Fatalf("new Codex preference: enabled=%t saved=%t (%v)", enabled, saved, err)
+	}
+	if hoj, err := store.HOJ(ctx); err != nil || hoj != nil {
+		t.Fatalf("new HOJ settings: %v (%v)", hoj, err)
+	}
+	if credentials, err := store.Credentials(ctx); err != nil || len(credentials) != 0 {
+		t.Fatalf("new provider credentials: count=%d (%v)", len(credentials), err)
+	}
+}
 
 func TestStoreRestart(t *testing.T) {
 	ctx := t.Context()

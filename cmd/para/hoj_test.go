@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"para/internal/catalog"
+	"para/internal/operator"
 )
 
 func TestHOJDashboardRestart(t *testing.T) {
@@ -184,9 +185,37 @@ func TestHOJDashboardRestart(t *testing.T) {
 	post(form.Encode(), server.URL, 303)
 	modelsAre(withHOJ("saved-model")...)
 	stop()
-	server, _ = start()
+	server, stop = start()
 	modelsAre(otherModels...)
 	pageContains("저장된 설정 <strong>비활성화", "등록된 모델 없음")
+	stop()
+
+	// Reopen a previously valid saved model after its evidence has expired.
+	// Disable the other eligible provider's key so auto cannot mask dispatch.
+	t.Setenv("GROQ_API_KEY", "")
+	cfg, err := catalog.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := catalog.ParseHOJSettings(true, true, catalog.Limits{RPM: 5, RPD: 50, TPM: 15000}, model("saved-model", evidence, now.AddDate(0, 0, -31)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := operator.Open(cfg.Server.DBPath + ".operator.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetHOJ(t.Context(), saved); err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server, _ = start()
+	modelsAre()
+	request("POST", "/v1/chat/completions", strings.Replace(chatBody, "free/auto", "hoj/saved-model", 1), 404)
+	request("POST", "/v1/chat/completions", chatBody, 503)
 	if calls.Load() != 1 {
 		t.Fatalf("got %d upstream calls, want one for the verified saved model", calls.Load())
 	}

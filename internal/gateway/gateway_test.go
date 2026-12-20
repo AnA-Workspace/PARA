@@ -61,13 +61,13 @@ type transportFunc func(*http.Request) (*http.Response, error)
 func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type fixture struct {
-	addr, db string
-	store    *quota.Store
-	client   *http.Client
-	mu       sync.Mutex
-	log      bytes.Buffer
-	calls    []mockCall
-	handler  Handler
+	addr, upstreamAddr, db string
+	store                  *quota.Store
+	client                 *http.Client
+	mu                     sync.Mutex
+	log                    bytes.Buffer
+	calls                  []mockCall
+	handler                Handler
 }
 
 type logWriter struct{ f *fixture }
@@ -84,6 +84,11 @@ func newFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWri
 }
 
 func newOperatorFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWriter, *http.Request, mockCall), state OperatorState, edits ...func(string) string) *fixture {
+	t.Helper()
+	return newGatewayFixture(t, routes, reply, state, true, edits...)
+}
+
+func newGatewayFixture(t *testing.T, routes []testProvider, reply func(http.ResponseWriter, *http.Request, mockCall), state OperatorState, recordTraffic bool, edits ...func(string) string) *fixture {
 	t.Helper()
 	dir := t.TempDir()
 	f := &fixture{db: filepath.Join(dir, "quota.db")}
@@ -134,12 +139,15 @@ func newOperatorFixture(t *testing.T, routes []testProvider, reply func(http.Res
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		f.mu.Lock()
-		f.calls = append(f.calls, call)
-		f.mu.Unlock()
+		if recordTraffic {
+			f.mu.Lock()
+			f.calls = append(f.calls, call)
+			f.mu.Unlock()
+		}
 		reply(w, r, call)
 	}))
 	t.Cleanup(mock.Close)
+	f.upstreamAddr = mock.URL
 	addr, err := url.Parse(mock.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +170,11 @@ func newOperatorFixture(t *testing.T, routes []testProvider, reply func(http.Res
 		local.Header.Set("X-Test-Provider", p)
 		return mock.Client().Transport.RoundTrip(local)
 	})
-	f.handler = newHandler(config, f.store, slog.New(slog.NewJSONHandler(logWriter{f}, nil)), provider.Client{Transport: transport}, state)
+	var logs io.Writer = io.Discard
+	if recordTraffic {
+		logs = logWriter{f}
+	}
+	f.handler = newHandler(config, f.store, slog.New(slog.NewJSONHandler(logs, nil)), provider.Client{Transport: transport}, state)
 	server := httptest.NewServer(f.handler)
 	t.Cleanup(server.Close)
 	f.addr, f.client = server.URL, server.Client()
@@ -306,6 +318,35 @@ func TestChatPinnedPayloadAndUsage(t *testing.T) {
 	}
 	f.assertCalls(t, "openrouter/org/bravo:free", "gemini/gamma", "groq/alpha")
 	f.assertCharges(t, 3, 15, 0)
+}
+
+func TestPinnedFailureAndAutoFreeEligibility(t *testing.T) {
+	first, missing := groq, gemini
+	first.models = []string{"without-consent", "alpha"}
+	missing.key = false
+	f := newFixture(t, []testProvider{first, missing, openRouter}, func(w http.ResponseWriter, _ *http.Request, c mockCall) {
+		if c.model == "alpha" {
+			http.Error(w, upstream, http.StatusPaymentRequired)
+			return
+		}
+		writeMockJSON(w)
+	}, func(text string) string {
+		return "version: 1\n" + strings.Replace(text, "data_use: no_train", "data_use: may_train", 1)
+	})
+	for _, model := range []string{"groq/without-consent", "gemini/gamma", "openrouter/org/bravo", "alpha"} {
+		if status, _, _ := f.chat(t, model, ""); status != 404 {
+			t.Errorf("ineligible or unqualified pin %s returned %d", model, status)
+		}
+	}
+	if status, headers, body := f.chat(t, "groq/alpha", ""); status != 503 || headers.Get(routeHeader) != "" || strings.Contains(body, upstream) {
+		t.Fatalf("failed pin: %d %s", status, body)
+	}
+	f.assertCalls(t, "groq/alpha")
+	const free = "openrouter/org/bravo:free"
+	if status, headers, body := f.chat(t, "free/auto", ""); status != 200 || headers.Get(routeHeader) != free || body != response {
+		t.Fatalf("free fallback: %d %s", status, body)
+	}
+	f.assertCalls(t, "groq/alpha", "groq/alpha", free)
 }
 
 func TestOrderedFallbackAndCooldown(t *testing.T) {
@@ -458,6 +499,46 @@ func TestCancellationChargesDispatchedAttempt(t *testing.T) {
 	case <-canceled:
 	case <-time.After(3 * time.Second):
 		t.Fatal("cancellation did not reach mock")
+	}
+	f.assertCharges(t, 1, defaultOutput+len(prompt)+48, 0)
+	f.assertCalls(t, "groq/alpha")
+}
+
+func TestStreamCancellationAfterFirstEvent(t *testing.T) {
+	canceled := make(chan struct{})
+	f := newFixture(t, []testProvider{groq, gemini}, func(w http.ResponseWriter, r *http.Request, c mockCall) {
+		if c.provider != "groq" {
+			t.Error("canceled stream fell back")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, chunk)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(canceled)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.addr+"/v1/chat/completions", strings.NewReader(chatBody("free/auto", `,"stream":true`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+routerKey)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := f.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	frame := make([]byte, len(chunk))
+	if _, err := io.ReadFull(res.Body, frame); err != nil || string(frame) != chunk || res.Header.Get(routeHeader) != "groq/alpha" {
+		t.Fatalf("first frame: %s (%v)", frame, err)
+	}
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream cancellation did not reach mock")
 	}
 	f.assertCharges(t, 1, defaultOutput+len(prompt)+48, 0)
 	f.assertCalls(t, "groq/alpha")
