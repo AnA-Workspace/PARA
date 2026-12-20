@@ -356,12 +356,12 @@ type registryProbe struct {
 	eligible     int
 }
 
-func (r *registryProbe) EligibleCandidates(model string, required catalog.Capabilities, now time.Time) ([]catalog.Candidate, bool) {
+func (r *registryProbe) EligibleCandidates(model string, required catalog.Requirements, now time.Time) catalog.Eligibility {
 	r.seenModel = model
-	r.seenFeatures = required
-	result, available := r.catalog.EligibleCandidates(model, required, now)
-	r.eligible = len(result)
-	return result, available
+	r.seenFeatures = required.Capabilities
+	result := r.catalog.EligibleCandidates(model, required, now)
+	r.eligible = len(result.Candidates)
+	return result
 }
 
 func TestRegistryEligibilityIsIndependentOfSelection(t *testing.T) {
