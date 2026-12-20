@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,8 +40,8 @@ type Result struct {
 
 // Error never includes upstream diagnostics, request content or credentials.
 type Error struct {
-	// Kind is invalid_provider, invalid_model, invalid_request, transport,
-	// http, invalid_response, invalid_stream, or downstream.
+	// Kind is invalid_provider, invalid_model, invalid_request, invalid_destination,
+	// transport, http, invalid_response, invalid_stream, or downstream.
 	Kind       string
 	Status     int // Non-200 upstream HTTP status, otherwise zero.
 	RetryAfter time.Duration
@@ -73,9 +74,17 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 	if _, ok := ModelBase(name, model); !ok {
 		return result, &Error{Kind: "invalid_model"}
 	}
+	if key == "" || strings.ContainsFunc(key, func(r rune) bool { return r <= ' ' || r > '~' }) {
+		return result, &Error{Kind: "invalid_request"}
+	}
+	return c.chat(ctx, w, a, key, model, body)
+}
+
+func (c Client) chat(ctx context.Context, w http.ResponseWriter, a adapter, key, model string, body []byte) (Result, error) {
+	var result Result
 	var fields map[string]json.RawMessage
 	var stream bool
-	if key == "" || strings.ContainsFunc(key, func(r rune) bool { return r <= ' ' || r > '~' }) || model == "" || !utf8.ValidString(model) {
+	if model == "" || !utf8.ValidString(model) || a.maxRequestBytes > 0 && len(body) > a.maxRequestBytes {
 		return result, &Error{Kind: "invalid_request"}
 	}
 	if json.Unmarshal(body, &fields) != nil || fields == nil {
@@ -88,10 +97,13 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 		if field != "model" && strings.EqualFold(field, "model") {
 			return result, &Error{Kind: "invalid_request"}
 		}
+		if a.requestFields != nil && !slices.Contains(a.requestFields, field) {
+			return result, &Error{Kind: "invalid_request"}
+		}
 	}
 	fields["model"], _ = json.Marshal(model)
 	payload, err := json.Marshal(fields)
-	if err != nil {
+	if err != nil || a.maxRequestBytes > 0 && len(payload) > a.maxRequestBytes {
 		return result, &Error{Kind: "invalid_request"}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint, bytes.NewReader(payload))
@@ -100,7 +112,9 @@ func (c Client) Chat(ctx context.Context, w http.ResponseWriter, name, key, mode
 	}
 	// Leave replay decisions to the router, including on a stale connection.
 	req.GetBody = nil
-	req.Header.Set("Authorization", "Bearer "+key)
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	want := "application/json"
 	if stream {
