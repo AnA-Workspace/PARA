@@ -6,14 +6,16 @@ import (
 	"strings"
 )
 
-// Endpoints and evidence hosts are source-controlled, never taken from YAML.
+// Registry endpoints and evidence hosts are source-controlled, never taken from YAML.
 type adapter struct {
-	endpoint      string
-	evidenceHosts []string
-	maxTokens     string
-	modelBase     func(string) (string, bool)
-	freeFields    func(map[string]any)
-	quota         func(headerLookup) QuotaHint
+	endpoint        string
+	evidenceHosts   []string
+	maxTokens       string
+	maxRequestBytes int      // Zero leaves request size limits to the caller.
+	requestFields   []string // Nil leaves field filtering to the caller.
+	modelBase       func(string) (string, bool)
+	freeFields      func(map[string]any)
+	quota           func(headerLookup) QuotaHint
 }
 
 var adapters = map[string]adapter{
