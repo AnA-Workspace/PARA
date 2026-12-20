@@ -26,7 +26,7 @@ import (
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to the PARA catalog")
-	localAdmin := flag.Bool("local-admin", false, "allow unauthenticated administration on an explicitly configured loopback listener")
+	localAdmin := flag.Bool("local-admin", false, "deprecated: administration is always unauthenticated")
 	codexGateway := flag.Bool("codex-gateway", true, "enable ChatGPT sign-in passthrough on an explicitly configured loopback listener")
 	flag.Parse()
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -91,9 +91,6 @@ func run(configPath string, opts serverOptions, logger *slog.Logger) error {
 
 func openHandler(config *catalog.File, adminKey string, opts serverOptions, logger *slog.Logger) (http.Handler, func(), error) {
 	loopback := config.ExplicitLoopback()
-	if opts.localAdmin && !loopback {
-		return nil, nil, errors.New("-local-admin requires an explicit loopback IP:port in server.listen")
-	}
 	state, err := operator.Open(config.Server.DBPath + ".operator.db")
 	if err != nil {
 		return nil, nil, errors.New("cannot open operator database")
@@ -103,14 +100,16 @@ func openHandler(config *catalog.File, adminKey string, opts serverOptions, logg
 		state.Close()
 		return nil, nil, errors.New("cannot load saved HOJ settings")
 	}
+	credentials, err := state.Credentials(context.Background())
+	if err != nil {
+		state.Close()
+		return nil, nil, errors.New("cannot load provider credentials")
+	}
+	config = config.WithCredentials(credentials)
 	cfg, err := config.Resolve(hoj)
 	if err != nil {
 		state.Close()
 		return nil, nil, err
-	}
-	if adminKey != "" && adminKey == cfg.RouterKey {
-		state.Close()
-		return nil, nil, errors.New("PARA_ADMIN_KEY must differ from the router key")
 	}
 	store, err := quota.Open(cfg.DBPath)
 	if err != nil {
@@ -137,7 +136,15 @@ func openHandler(config *catalog.File, adminKey string, opts serverOptions, logg
 	}
 	handler := routes(api, store, admin.Options{
 		Key: adminKey, LocalOnly: opts.localAdmin, Operator: state, DefaultStrategy: cfg.Strategy,
-		Catalog: cfg, ValidateHOJ: config.ValidateHOJ,
+		CredentialProviders: config.CredentialProviders(), EffectiveCredentials: credentials,
+		ValidateCredentials: func(values map[string]string) error {
+			savedHOJ, err := state.HOJ(context.Background())
+			if err != nil {
+				return err
+			}
+			_, err = config.WithCredentials(values).Resolve(savedHOJ)
+			return err
+		}, Catalog: cfg, ValidateHOJ: config.ValidateHOJ,
 		Codex: admin.CodexOptions{Listen: cfg.Listen, ExplicitLoopback: loopback, DisabledByFlag: opts.disableCodex},
 	}, codexAPI)
 	return handler, func() { state.Close(); store.Close() }, nil

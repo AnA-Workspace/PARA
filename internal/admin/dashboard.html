@@ -13,9 +13,26 @@
     {{if .Logo}}<img src="{{.Logo}}" alt="" width="28" height="28">{{end}}
     <h1>PARA 관리</h1>
   </header>
+  <p>이 관리 화면은 로그인 없이 열립니다. 이 주소에 접속할 수 있는 사람은 설정과 키를 변경할 수 있습니다.</p>
   <p class="intro">라우팅 설정과 호출 키를 관리하고 공급자 사용 현황을 확인하세요.</p>
   <nav aria-label="관리 메뉴"><a href="#routing">라우팅</a>{{if .Controls}}<a href="#codex">Codex</a>{{if .Controls.HOJ}}<a href="#hoj">HOJ</a>{{end}}<a href="#keys">호출 키</a>{{end}}<a href="#requests">요청 집계</a><a href="#providers">공급자</a><a href="#models">모델</a><a href="#quotas">할당량</a></nav>
   {{with .Controls}}
+  <section>
+    <h2>공급자 API 키</h2>
+    <p>공급자 키는 PARA 호출 키 및 ChatGPT 로그인과 별개입니다. 저장한 변경은 재시작 후 적용됩니다. 키는 서버 SQLite 파일에 평문으로 저장됩니다.</p>
+    <p>삭제는 환경 키도 사용하지 않도록 비웁니다. 환경으로 초기화하면 환경 변수 값을 다시 사용합니다.</p>
+    {{range .Credentials}}
+    <h3>{{.ID}}</h3>
+    <p>환경 {{.Environment}} · 저장 소스 {{.Source}} · {{if .Present}}키 있음{{else}}키 없음{{end}} · 현재 적용 {{.EffectiveSource}} · {{if .EffectivePresent}}키 있음{{else}}키 없음{{end}}{{if .Pending}} · 재시작 대기{{end}}</p>
+    <form method="post" action="/admin/credentials">
+      <input type="hidden" name="provider" value="{{.ID}}">
+      <label>새 API 키<input type="password" name="secret" autocomplete="new-password" maxlength="512"></label>
+      <button name="action" value="save">저장 / 교체</button>
+      <button name="action" value="delete">삭제</button>
+      <button name="action" value="reset">환경으로 초기화</button>
+    </form>
+    {{end}}
+  </section>
   <section aria-labelledby="routing">
     <h2 id="routing">라우팅 전략</h2>
     <p>free/auto 모델 요청에 적용할 전략을 선택하세요. 무료 정책은 그대로 적용됩니다.</p>

@@ -78,16 +78,19 @@ func (f SnapshotFunc) Snapshot(ctx context.Context) (Snapshot, error) { return f
 
 // Options supplies the operator credential and optional probes and branding.
 type Options struct {
-	// Key must be distinct from the gateway API key. Empty disables protected endpoints.
+	// Key protects metrics only. Empty disables metrics.
 	Key string
-	// LocalOnly skips Basic Auth. The caller must bind only to an explicit loopback IP.
+	// LocalOnly enables legacy loopback-host access to metrics without Basic Auth.
 	LocalOnly bool
 	// Operator enables client key management and the free/auto strategy editor.
-	Operator        *operator.Store
-	DefaultStrategy string
-	Catalog         *catalog.Config
-	ValidateHOJ     func(catalog.HOJSettings) error
-	Codex           CodexOptions
+	Operator             *operator.Store
+	DefaultStrategy      string
+	Catalog              *catalog.Config
+	ValidateHOJ          func(catalog.HOJSettings) error
+	Codex                CodexOptions
+	CredentialProviders  []catalog.CredentialProvider
+	EffectiveCredentials map[string]string
+	ValidateCredentials  func(map[string]string) error
 	// Source supplies the dashboard and metrics; nil is an empty snapshot.
 	Source SnapshotSource
 	// Health optionally checks local service dependencies without calling providers.
@@ -134,7 +137,7 @@ var dashboard = template.Must(template.New("dashboard").Funcs(template.FuncMap{
 }).Parse(dashboardHTML))
 
 // New returns an exact-path handler for the /admin routes, /metrics, and /healthz.
-// Only /healthz is public by default. Basic Auth uses the username "admin".
+// Administration and health are public. Metrics retains its separate access policy.
 func New(opts Options) http.Handler {
 	keyHash := sha256.Sum256([]byte(opts.Key))
 	userHash := sha256.Sum256([]byte(username))
@@ -167,27 +170,29 @@ func New(opts Options) http.Handler {
 				return
 			}
 			fmt.Fprintln(w, "ok")
-		case "/admin/hoj", "/admin/codex", "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
-			if opts.LocalOnly {
-				if !loopbackHost(r.Host) {
-					http.Error(w, "루프백 주소로 접속하세요.", http.StatusForbidden)
+		case "/admin/credentials", "/admin/hoj", "/admin/codex", "/admin", "/admin/", "/metrics", "/admin/strategy", "/admin/keys/issue", "/admin/keys/revoke":
+			if r.URL.Path == "/metrics" {
+				if opts.LocalOnly {
+					if !loopbackHost(r.Host) {
+						http.Error(w, "루프백 주소로 접속하세요.", http.StatusForbidden)
+						return
+					}
+				} else if opts.Key == "" {
+					http.NotFound(w, r)
 					return
-				}
-			} else if opts.Key == "" {
-				http.NotFound(w, r)
-				return
-			} else {
-				user, key, ok := r.BasicAuth()
-				gotUser := sha256.Sum256([]byte(user))
-				gotKey := sha256.Sum256([]byte(key))
-				match := subtle.ConstantTimeCompare(gotUser[:], userHash[:]) & subtle.ConstantTimeCompare(gotKey[:], keyHash[:])
-				if !ok || match != 1 {
-					w.Header().Set("WWW-Authenticate", `Basic realm="PARA admin", charset="UTF-8"`)
-					http.Error(w, "인증이 필요합니다.", http.StatusUnauthorized)
-					return
+				} else {
+					user, key, ok := r.BasicAuth()
+					gotUser := sha256.Sum256([]byte(user))
+					gotKey := sha256.Sum256([]byte(key))
+					match := subtle.ConstantTimeCompare(gotUser[:], userHash[:]) & subtle.ConstantTimeCompare(gotKey[:], keyHash[:])
+					if !ok || match != 1 {
+						w.Header().Set("WWW-Authenticate", `Basic realm="PARA admin", charset="UTF-8"`)
+						http.Error(w, "인증이 필요합니다.", http.StatusUnauthorized)
+						return
+					}
 				}
 			}
-			if r.URL.Path == "/admin/hoj" || r.URL.Path == "/admin/codex" || r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {
+			if r.URL.Path == "/admin/credentials" || r.URL.Path == "/admin/hoj" || r.URL.Path == "/admin/codex" || r.URL.Path == "/admin/strategy" || r.URL.Path == "/admin/keys/issue" || r.URL.Path == "/admin/keys/revoke" {
 				if opts.Operator == nil || (r.URL.Path == "/admin/hoj" && opts.ValidateHOJ == nil) {
 					http.NotFound(w, r)
 					return

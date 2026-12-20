@@ -11,6 +11,7 @@ import (
 )
 
 type controls struct {
+	Credentials      []credentialStatus
 	Codex            codexStatus
 	HOJ              *hojStatus
 	Current, Default string
@@ -69,6 +70,9 @@ func loadControls(r *http.Request, opts Options) (*controls, error) {
 	if opts.Catalog != nil && opts.ValidateHOJ != nil {
 		settings.HOJ, err = loadHOJ(ctx, opts.Catalog, store)
 	}
+	if err == nil {
+		settings.Credentials, err = credentialStatuses(r, opts)
+	}
 	return settings, err
 }
 
@@ -106,6 +110,43 @@ func writeOperator(w http.ResponseWriter, r *http.Request, csrf *http.CrossOrigi
 	ctx, store := r.Context(), opts.Operator
 	var err error
 	switch r.URL.Path {
+	case "/admin/credentials":
+		id, action, secret := r.PostForm.Get("provider"), r.PostForm.Get("action"), r.PostForm.Get("secret")
+		allowed := false
+		for _, p := range opts.CredentialProviders {
+			if p.ID == id {
+				allowed = true
+			}
+		}
+		if !allowed || len(r.PostForm["provider"]) != 1 || len(r.PostForm["action"]) != 1 || len(r.PostForm["secret"]) > 1 || len(r.PostForm) > 3 {
+			http.Error(w, "Invalid credential form", http.StatusBadRequest)
+			return
+		}
+		values, loadErr := store.Credentials(ctx)
+		if loadErr != nil {
+			http.Error(w, "Credential unavailable", 503)
+			return
+		}
+		switch action {
+		case "reset":
+			delete(values, id)
+		case "delete":
+			values[id] = ""
+		case "save":
+			values[id] = secret
+		default:
+			http.Error(w, "Invalid action", 400)
+			return
+		}
+		if opts.ValidateCredentials != nil && opts.ValidateCredentials(values) != nil {
+			http.Error(w, "Invalid or reused credential", 400)
+			return
+		}
+		err = store.SetCredential(ctx, id, action, secret)
+		if err != nil {
+			http.Error(w, "Credential could not be saved", http.StatusBadRequest)
+			return
+		}
 	case "/admin/codex":
 		enabled, ok := formBool(r.PostForm["enabled"])
 		if !ok || len(r.PostForm) != 1 || r.URL.Query().Has("enabled") {
