@@ -23,14 +23,15 @@ type HOJSettings struct {
 }
 
 type model struct {
-	ID           string
-	FreeVerified yamlBool `yaml:"free_verified"`
-	Evidence     string
-	VerifiedAt   string   `yaml:"verified_at"`
-	DataUse      string   `yaml:"data_use,omitempty"`
-	AllowDataUse yamlBool `yaml:"allow_data_use,omitempty"`
-	Weight       yamlInt  `yaml:",omitempty"`
-	Capabilities struct {
+	ID            string
+	FreeVerified  yamlBool `yaml:"free_verified"`
+	Evidence      string
+	VerifiedAt    string   `yaml:"verified_at"`
+	DataUse       string   `yaml:"data_use,omitempty"`
+	AllowDataUse  yamlBool `yaml:"allow_data_use,omitempty"`
+	Weight        yamlInt  `yaml:",omitempty"`
+	ContextTokens yamlInt  `yaml:"context_tokens,omitempty"`
+	Capabilities  struct {
 		Tools          yamlBool `yaml:"tools,omitempty"`
 		ToolsStream    yamlBool `yaml:"tools_stream,omitempty"`
 		JSONMode       yamlBool `yaml:"json_mode,omitempty"`

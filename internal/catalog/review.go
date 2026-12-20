@@ -40,6 +40,8 @@ type Review struct {
 	Capabilities                          Capabilities
 	freeDate, featureDate                 time.Time
 	features                              Capabilities
+	logicalID                             string
+	contextTokens                         int
 	routeIndex                            int // 1-based index of the startup-eligible candidate; zero if excluded.
 }
 

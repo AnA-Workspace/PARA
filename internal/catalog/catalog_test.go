@@ -132,7 +132,7 @@ func TestSavedHOJEvidenceExpiresWithoutPreventingStartup(t *testing.T) {
 	}
 	for _, id := range []string{Auto, "hoj/expired-model"} {
 		count := 0
-		for deployment, reason := range cfg.Registry().Evaluate(id, Capabilities{}, expired) {
+		for deployment, reason := range cfg.Registry().Evaluate(id, Requirements{}, expired) {
 			count++
 			if deployment.ID != "hoj/expired-model" || reason != FreeEvidenceExpired {
 				t.Fatalf("unexpected decision for %s: %+v %s", id, deployment, reason)

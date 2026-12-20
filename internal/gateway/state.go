@@ -184,19 +184,7 @@ func (g *gateway) order(candidates []catalog.Candidate, strategy string) {
 	}
 	switch strategy {
 	case "weighted":
-		// Independent exponential clocks give a weighted draw without replacement.
-		type weighted struct {
-			candidate catalog.Candidate
-			priority  float64
-		}
-		queue := make([]weighted, len(candidates))
-		for i, c := range candidates {
-			queue[i] = weighted{c, rand.ExpFloat64() / float64(c.Weight)}
-		}
-		slices.SortStableFunc(queue, func(a, b weighted) int { return cmp.Compare(a.priority, b.priority) })
-		for i, entry := range queue {
-			candidates[i] = entry.candidate
-		}
+		orderWeighted(candidates, rand.ExpFloat64)
 	case "fastest", "adaptive":
 		g.mu.RLock()
 		defer g.mu.RUnlock()
@@ -215,6 +203,22 @@ func (g *gateway) order(candidates []catalog.Candidate, strategy string) {
 			}
 			return cmp.Compare(x.latency, y.latency)
 		})
+	}
+}
+
+func orderWeighted(candidates []catalog.Candidate, draw func() float64) {
+	// Independent exponential clocks give a weighted draw without replacement.
+	type weighted struct {
+		candidate catalog.Candidate
+		priority  float64
+	}
+	queue := make([]weighted, len(candidates))
+	for i, c := range candidates {
+		queue[i] = weighted{c, draw() / float64(c.Weight)}
+	}
+	slices.SortStableFunc(queue, func(a, b weighted) int { return cmp.Compare(a.priority, b.priority) })
+	for i, entry := range queue {
+		candidates[i] = entry.candidate
 	}
 }
 

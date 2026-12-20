@@ -54,7 +54,7 @@ func TestRegistryV1Decisions(t *testing.T) {
 			for range 2 {
 				var ids []string
 				var reasons []DecisionReason
-				for deployment, reason := range registry.Evaluate(tc.id, tc.required, tc.now) {
+				for deployment, reason := range registry.Evaluate(tc.id, Requirements{Capabilities: tc.required}, tc.now) {
 					ids = append(ids, deployment.ID)
 					reasons = append(reasons, reason)
 					if deployment.Model.ID != deployment.ID || deployment.Provider+"/"+deployment.UpstreamModel != deployment.ID || deployment.Connection.ID != deployment.Provider {
@@ -78,16 +78,16 @@ func TestRegistryV1Decisions(t *testing.T) {
 					t.Fatalf("registry returned %v %v; want %v %v", ids, reasons, tc.ids, tc.reasons)
 				}
 			}
-			candidates, available := cfg.EligibleCandidates(tc.id, tc.required, tc.now)
+			result := cfg.EligibleCandidates(tc.id, Requirements{Capabilities: tc.required}, tc.now)
 			var eligible []string
-			for _, candidate := range candidates {
+			for _, candidate := range result.Candidates {
 				eligible = append(eligible, candidate.ID())
 				if saved := tc.credentials[candidate.Provider]; saved != "" && candidate.APIKey != saved {
 					t.Fatal("saved key was not used by dispatch")
 				}
 			}
-			if !slices.Equal(eligible, tc.eligible) || available != tc.available {
-				t.Fatalf("dispatch returned %v, available=%t; want %v, available=%t", eligible, available, tc.eligible, tc.available)
+			if !slices.Equal(eligible, tc.eligible) || result.Available != tc.available {
+				t.Fatalf("dispatch returned %v, available=%t; want %v, available=%t", eligible, result.Available, tc.eligible, tc.available)
 			}
 		})
 	}
