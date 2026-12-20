@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 
+	"para/internal/codexlogin"
 	"para/internal/operator"
 )
 
@@ -28,6 +29,8 @@ type codexStatus struct {
 	CodexOptions
 	Enabled, Saved, Effective bool
 	Endpoint, ExampleEndpoint string
+	Login                     codexlogin.Status
+	Challenge                 codexlogin.Challenge
 }
 
 func loadControls(r *http.Request, opts Options) (*controls, error) {
@@ -67,6 +70,9 @@ func loadControls(r *http.Request, opts Options) (*controls, error) {
 		}
 	}
 	settings := &controls{Codex: codex, Current: current, Default: opts.DefaultStrategy, Strategies: operator.Strategies(), Keys: keys}
+	if hasLoginManager(opts.CodexLogin) {
+		settings.Codex.Login = opts.CodexLogin.Snapshot()
+	}
 	if opts.Catalog != nil && opts.ValidateHOJ != nil {
 		settings.HOJ, err = loadHOJ(ctx, opts.Catalog, store)
 	}
@@ -110,6 +116,45 @@ func writeOperator(w http.ResponseWriter, r *http.Request, csrf *http.CrossOrigi
 	ctx, store := r.Context(), opts.Operator
 	var err error
 	switch r.URL.Path {
+	case "/admin/codex-login":
+		if !hasLoginManager(opts.CodexLogin) {
+			http.Error(w, "Codex login runtime is not configured.", http.StatusServiceUnavailable)
+			return
+		}
+		action := r.PostForm.Get("action")
+		if len(r.PostForm) != 1 {
+			http.Error(w, "Invalid Codex login form", 400)
+			return
+		}
+		var challenge codexlogin.Challenge
+		switch action {
+		case "browser", "device":
+			flow := "chatgpt"
+			if action == "device" {
+				flow = "chatgptDeviceCode"
+			}
+			challenge, err = opts.CodexLogin.Start(ctx, flow)
+		case "cancel":
+			err = opts.CodexLogin.Cancel(ctx)
+		case "logout":
+			err = opts.CodexLogin.Logout(ctx)
+		default:
+			http.Error(w, "Invalid action", 400)
+			return
+		}
+		if err != nil {
+			http.Error(w, "Codex login action failed; check the configured official runtime.", http.StatusServiceUnavailable)
+			return
+		}
+		settings, loadErr := loadControls(r, opts)
+		if loadErr != nil {
+			http.Error(w, "Codex login status unavailable.", 503)
+			return
+		}
+		settings.Codex.Challenge = challenge
+		page := dashboardPage{Controls: settings, CSS: template.CSS(dashboardCSS)}
+		render(w, "dashboard", page)
+		return
 	case "/admin/credentials":
 		id, action, secret := r.PostForm.Get("provider"), r.PostForm.Get("action"), r.PostForm.Get("secret")
 		allowed := false
