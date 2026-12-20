@@ -87,16 +87,22 @@ func (s *Store) Reserve(ctx context.Context, group string, l Limits, estimate in
 	if _, err = tx.ExecContext(ctx, `DELETE FROM quota_usage WHERE at_ns < ?`, min(day, now.Add(-settlementWindow).UnixNano())); err != nil {
 		return nil, err
 	}
-	var rpm, rpd, tpm int
-	var blocked bool
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE at_ns > ?),
- count(*) FILTER (WHERE at_ns >= ?),coalesce(sum(tokens) FILTER (WHERE at_ns > ? AND ? > 0),0),
- EXISTS(SELECT 1 FROM quota_cooldown WHERE bucket=? AND until_ns>?)
- FROM quota_usage WHERE bucket=?`, minute, day, minute, l.TPM, group, now.UnixNano(), group).Scan(&rpm, &rpd, &tpm, &blocked)
+	var rpm, tpm int
+	var dailyLimitReached, blocked bool
+	// Scan only recent rows for minute usage. The daily check needs only the
+	// existence of the limit-th row, which the (bucket, at_ns) index covers.
+	err = tx.QueryRowContext(ctx, `SELECT count(*),
+  coalesce(sum(tokens) FILTER (WHERE :tpm>0),0),
+  CASE WHEN :rpd>0 THEN EXISTS(SELECT 1 FROM quota_usage
+    WHERE bucket=:bucket AND at_ns>=:day LIMIT 1 OFFSET (:rpd-1)) ELSE 0 END,
+  EXISTS(SELECT 1 FROM quota_cooldown WHERE bucket=:bucket AND until_ns>:now)
+  FROM quota_usage WHERE bucket=:bucket AND at_ns>:minute AND (:rpm>0 OR :tpm>0)`,
+		sql.Named("bucket", group), sql.Named("day", day), sql.Named("minute", minute), sql.Named("now", now.UnixNano()),
+		sql.Named("rpm", l.RPM), sql.Named("rpd", l.RPD), sql.Named("tpm", l.TPM)).Scan(&rpm, &tpm, &dailyLimitReached, &blocked)
 	if err != nil {
 		return nil, err
 	}
-	if blocked || l.RPM > 0 && rpm >= l.RPM || l.RPD > 0 && rpd >= l.RPD || l.TPM > 0 && estimate > l.TPM-tpm {
+	if blocked || dailyLimitReached || l.RPM > 0 && rpm >= l.RPM || l.TPM > 0 && estimate > l.TPM-tpm {
 		return nil, ErrLimited
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO quota_usage(bucket,at_ns,tokens,pending) VALUES (?,?,?,1)`, group, now.UnixNano(), estimate)
