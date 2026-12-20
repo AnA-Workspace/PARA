@@ -349,6 +349,67 @@ func TestPinnedFailureAndAutoFreeEligibility(t *testing.T) {
 	f.assertCalls(t, "groq/alpha", "groq/alpha", free)
 }
 
+type registryProbe struct {
+	discovered []catalog.Candidate
+	seenModel  string
+	eligible   int
+	selectedID string
+}
+
+func (r *registryProbe) Discover(model string) []catalog.Candidate {
+	r.seenModel = model
+	return append([]catalog.Candidate(nil), r.discovered...)
+}
+
+func (r *registryProbe) Eligible(candidates []catalog.Candidate, req chatRequest, now time.Time) []catalog.Candidate {
+	result := make([]catalog.Candidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		if req.supported(candidate.Capabilities(now)) {
+			r.eligible++
+			if candidate.ID() == r.selectedID {
+				result = append(result, candidate)
+			}
+		}
+	}
+	return result
+}
+
+func TestRegistryEligibilityIsIndependentOfSelection(t *testing.T) {
+	f := newFixture(t, []testProvider{groq, openRouter}, func(w http.ResponseWriter, _ *http.Request, _ mockCall) { writeMockJSON(w) })
+	g := f.handler.(*gateway)
+	original := g.registry.Discover(catalog.Auto)
+	probe := &registryProbe{discovered: original, selectedID: original[0].ID()}
+	g.registry = probe
+	selectorCalls := 0
+	g.selector = selectorFunc(func(candidates []catalog.Candidate, _ string) {
+		selectorCalls++
+		if len(candidates) != 1 || candidates[0].ID() != original[0].ID() {
+			t.Errorf("selector received unexpected eligible candidates: %v", candidateIDs(candidates))
+		}
+	})
+	status, headers, _ := f.request(t, http.MethodPost, "/v1/chat/completions", routerKey, chatBody(catalog.Auto, ""))
+	if status != http.StatusOK || probe.seenModel != catalog.Auto || probe.eligible != len(original) || selectorCalls != 1 {
+		t.Fatalf("status=%d model=%q eligible=%d/%d selector calls=%d", status, probe.seenModel, probe.eligible, len(original), selectorCalls)
+	}
+	if headers.Get(routeHeader) != original[0].ID() {
+		t.Fatalf("route=%q, want %q", headers.Get(routeHeader), original[0].ID())
+	}
+}
+
+func candidateIDs(candidates []catalog.Candidate) []string {
+	ids := make([]string, len(candidates))
+	for i, candidate := range candidates {
+		ids[i] = candidate.ID()
+	}
+	return ids
+}
+
+type selectorFunc func([]catalog.Candidate, string)
+
+func (f selectorFunc) Select(candidates []catalog.Candidate, strategy string) {
+	f(candidates, strategy)
+}
+
 func TestOrderedFallbackAndCooldown(t *testing.T) {
 	first, second := groq, openRouter
 	first.models = []string{"alpha", "alpha-2"}

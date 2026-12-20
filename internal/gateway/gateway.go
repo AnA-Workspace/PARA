@@ -48,6 +48,29 @@ type gateway struct {
 	circuits      map[string]breaker
 	observed      map[string]observations
 	mux           *http.ServeMux
+	registry      candidateRegistry
+	selector      routeSelector
+}
+
+// candidateRegistry owns discovery and request eligibility; routeSelector only
+// orders already-eligible candidates for dispatch.
+type candidateRegistry interface {
+	Discover(model string) []catalog.Candidate
+	Eligible([]catalog.Candidate, chatRequest, time.Time) []catalog.Candidate
+}
+
+type routeSelector interface {
+	Select([]catalog.Candidate, string)
+}
+
+type configRegistry struct{ config *catalog.Config }
+
+func (r configRegistry) Discover(model string) []catalog.Candidate {
+	return r.config.Candidates(model)
+}
+
+func (configRegistry) Eligible(candidates []catalog.Candidate, req chatRequest, now time.Time) []catalog.Candidate {
+	return slices.DeleteFunc(candidates, func(c catalog.Candidate) bool { return !req.supported(c.Capabilities(now)) })
 }
 
 // Handler serves the OpenAI API and exposes a separate local state snapshot.
@@ -82,6 +105,8 @@ func newHandler(config *catalog.Config, store *quota.Store, log *slog.Logger, cl
 		cooldownDirty: make(map[string]bool),
 		circuits:      make(map[string]breaker), observed: make(map[string]observations), mux: http.NewServeMux(),
 	}
+	g.registry = configRegistry{config: config}
+	g.selector = g
 	g.mux.HandleFunc("/v1/models", g.auth(http.MethodGet, g.models))
 	g.mux.HandleFunc("/v1/chat/completions", g.auth(http.MethodPost, g.chat))
 	return g
@@ -204,19 +229,19 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), RequestTimeout)
 	defer cancel()
-	candidates := g.config.Candidates(req.model)
-	if req.model != catalog.Auto && len(candidates) == 0 {
+	discovered := g.registry.Discover(req.model)
+	if req.model != catalog.Auto && len(discovered) == 0 {
 		writeError(w, http.StatusNotFound, "model_not_found", "The requested model is unavailable.", nil)
 		return
 	}
 	now := time.Now()
-	candidates = slices.DeleteFunc(candidates, func(c catalog.Candidate) bool { return !req.supported(c.Capabilities(now)) })
+	candidates := g.registry.Eligible(discovered, req, now)
 	if len(candidates) == 0 && (req.tools || req.jsonMode) {
 		writeError(w, http.StatusBadRequest, "unsupported_capability", "요청한 기능과 스트리밍 모드를 지원하는 검증된 경로가 없습니다.", nil)
 		return
 	}
 	if req.model == catalog.Auto {
-		g.order(candidates, g.strategy(ctx))
+		g.selector.Select(candidates, g.strategy(ctx))
 	}
 
 	var summaries []routeSummary

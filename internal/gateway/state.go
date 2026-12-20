@@ -217,3 +217,7 @@ func (g *gateway) order(candidates []catalog.Candidate, strategy string) {
 		})
 	}
 }
+
+func (g *gateway) Select(candidates []catalog.Candidate, strategy string) {
+	g.order(candidates, strategy)
+}
