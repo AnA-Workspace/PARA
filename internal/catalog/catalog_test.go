@@ -13,6 +13,11 @@ import (
 
 func fixture(t *testing.T) string {
 	t.Helper()
+	return fixtureAt(t, time.Now().UTC())
+}
+
+func fixtureAt(t *testing.T, now time.Time) string {
+	t.Helper()
 	t.Setenv("SERVER_KEY", "secret-server")
 	t.Setenv("KEY_A", "secret-A")
 	t.Setenv("KEY_B", "secret-B")
@@ -44,7 +49,7 @@ providers:
   limits: {rpm: 3, rpd: 60, tpm: 150}
   models:
   - {id: d, data_use: may_train, free_verified: true, evidence: https://aistudio.google.com/docs/pricing, verified_at: DATE}
-`, "DATE", time.Now().UTC().Format(time.DateOnly))
+`, "DATE", now.Format(time.DateOnly))
 }
 
 func load(t *testing.T, text string) (*Config, error) {
@@ -77,10 +82,6 @@ func TestRoutes(t *testing.T) {
 	routes[1] = Candidate{}
 	if got := c.Candidates(pin); len(got) != 1 || got[0] != pinned[0] {
 		t.Fatal("changing the returned candidates changed the catalog")
-	}
-	c.routes[1].verified = time.Now().AddDate(0, 0, -31)
-	if len(c.Candidates(pin)) != 0 || len(c.Models()) != 2 {
-		t.Fatal("expired pin")
 	}
 	t.Setenv("KEY_B", "")
 	c, err = load(t, strings.ReplaceAll(text, "data_use:", "allow_data_use: true, data_use:"))
@@ -128,6 +129,18 @@ func TestSavedHOJEvidenceExpiresWithoutPreventingStartup(t *testing.T) {
 	review := cfg.Revalidate(expired)
 	if len(cfg.Models()) != 0 || len(cfg.Candidates(Auto)) != 0 || len(review) != 1 || review[0].Status != "free_verification_required" {
 		t.Fatal("expired model must be visible to administrators but not routed")
+	}
+	for _, id := range []string{Auto, "hoj/expired-model"} {
+		count := 0
+		for deployment, reason := range cfg.Registry().Evaluate(id, Capabilities{}, expired) {
+			count++
+			if deployment.ID != "hoj/expired-model" || reason != FreeEvidenceExpired {
+				t.Fatalf("unexpected decision for %s: %+v %s", id, deployment, reason)
+			}
+		}
+		if count != 1 {
+			t.Fatalf("expected one excluded deployment for %s, got %d", id, count)
+		}
 	}
 }
 

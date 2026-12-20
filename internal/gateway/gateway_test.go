@@ -350,50 +350,43 @@ func TestPinnedFailureAndAutoFreeEligibility(t *testing.T) {
 }
 
 type registryProbe struct {
-	discovered []catalog.Candidate
-	seenModel  string
-	eligible   int
-	selectedID string
+	catalog      *catalog.Config
+	seenModel    string
+	seenFeatures catalog.Capabilities
+	eligible     int
 }
 
-func (r *registryProbe) Discover(model string) []catalog.Candidate {
+func (r *registryProbe) EligibleCandidates(model string, required catalog.Capabilities, now time.Time) ([]catalog.Candidate, bool) {
 	r.seenModel = model
-	return append([]catalog.Candidate(nil), r.discovered...)
-}
-
-func (r *registryProbe) Eligible(candidates []catalog.Candidate, req chatRequest, now time.Time) []catalog.Candidate {
-	result := make([]catalog.Candidate, 0, len(candidates))
-	for _, candidate := range candidates {
-		if req.supported(candidate.Capabilities(now)) {
-			r.eligible++
-			if candidate.ID() == r.selectedID {
-				result = append(result, candidate)
-			}
-		}
-	}
-	return result
+	r.seenFeatures = required
+	result, available := r.catalog.EligibleCandidates(model, required, now)
+	r.eligible = len(result)
+	return result, available
 }
 
 func TestRegistryEligibilityIsIndependentOfSelection(t *testing.T) {
-	f := newFixture(t, []testProvider{groq, openRouter}, func(w http.ResponseWriter, _ *http.Request, _ mockCall) { writeMockJSON(w) })
+	f := newFixture(t, []testProvider{openRouter, gemini}, func(w http.ResponseWriter, _ *http.Request, _ mockCall) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"ok\":true}"},"finish_reason":"stop"}]}`)
+	}, geminiFeatures)
 	g := f.handler.(*gateway)
-	original := g.registry.Discover(catalog.Auto)
-	probe := &registryProbe{discovered: original, selectedID: original[0].ID()}
+	probe := &registryProbe{catalog: g.config}
 	g.registry = probe
 	selectorCalls := 0
 	g.selector = selectorFunc(func(candidates []catalog.Candidate, _ string) {
 		selectorCalls++
-		if len(candidates) != 1 || candidates[0].ID() != original[0].ID() {
+		if len(candidates) != 1 || candidates[0].ID() != "gemini/gamma" {
 			t.Errorf("selector received unexpected eligible candidates: %v", candidateIDs(candidates))
 		}
 	})
-	status, headers, _ := f.request(t, http.MethodPost, "/v1/chat/completions", routerKey, chatBody(catalog.Auto, ""))
-	if status != http.StatusOK || probe.seenModel != catalog.Auto || probe.eligible != len(original) || selectorCalls != 1 {
-		t.Fatalf("status=%d model=%q eligible=%d/%d selector calls=%d", status, probe.seenModel, probe.eligible, len(original), selectorCalls)
+	status, headers, _ := f.chat(t, catalog.Auto, jsonFields)
+	if status != http.StatusOK || probe.seenModel != catalog.Auto || probe.seenFeatures != (catalog.Capabilities{JSONMode: true}) || probe.eligible != 1 || selectorCalls != 1 {
+		t.Fatalf("status=%d model=%q requirements=%+v eligible=%d selector calls=%d", status, probe.seenModel, probe.seenFeatures, probe.eligible, selectorCalls)
 	}
-	if headers.Get(routeHeader) != original[0].ID() {
-		t.Fatalf("route=%q, want %q", headers.Get(routeHeader), original[0].ID())
+	if headers.Get(routeHeader) != "gemini/gamma" {
+		t.Fatalf("route=%q, want gemini/gamma", headers.Get(routeHeader))
 	}
+	f.assertCalls(t, "gemini/gamma")
 }
 
 func candidateIDs(candidates []catalog.Candidate) []string {
