@@ -9,65 +9,82 @@ import (
 	"time"
 )
 
-// BenchmarkQuotaContention isolates quota work from the HTTP harness. Seeding
-// older charges varies the size of the daily window without changing the
-// rolling minute at the start of the run.
+// BenchmarkQuotaContention isolates quota work from the HTTP harness. It varies
+// old daily rows and recent rolling-window rows independently, and exercises
+// each limit dimension separately. It is diagnostic, not a production gate.
 func BenchmarkQuotaContention(b *testing.B) {
 	const workers = 32
-	for _, rows := range []int{0, 10000, 100000} {
-		b.Run(fmt.Sprintf("day_rows=%d", rows), func(b *testing.B) {
-			ctx := b.Context()
-			store, err := Open(filepath.Join(b.TempDir(), "quota.db"))
-			if err != nil {
-				b.Fatal(err)
-			}
-			b.Cleanup(func() { store.Close() })
-			now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-			store.now = func() time.Time { return now }
-			if _, err := store.db.ExecContext(ctx, `WITH RECURSIVE seed(n) AS (
-  SELECT 1 WHERE ?>0 UNION ALL SELECT n+1 FROM seed WHERE n<?
-) INSERT INTO quota_usage(bucket,at_ns,tokens,pending)
-  SELECT 'shared', ?, 16, 0 FROM seed`, rows, rows, now.Add(-time.Hour).UnixNano()); err != nil {
-				b.Fatal(err)
-			}
-			limits := Limits{RPM: 1_000_000_000, RPD: 1_000_000_000, TPM: 1_000_000_000}
-			type times struct{ reserve, settle time.Duration }
-			var measurements [workers]times
-			var wg sync.WaitGroup
-			before := store.db.Stats()
-			b.ResetTimer()
-			for worker := range workers {
-				wg.Go(func() {
-					for i := worker; i < b.N; i += workers {
-						start := time.Now()
-						reservation, err := store.Reserve(ctx, "shared", limits, 16)
-						reserved := time.Now()
-						if err != nil {
-							b.Error(err)
-							return
-						}
-						if err := reservation.Settle(ctx, 12); err != nil {
-							b.Error(err)
-							return
-						}
-						measurements[worker].reserve += reserved.Sub(start)
-						measurements[worker].settle += time.Since(reserved)
+	for _, oldRows := range []int{0, 10000, 100000} {
+		for _, recentRows := range []int{0, 10000, 100000} {
+			for _, dimension := range []string{"rpm", "rpd", "tpm"} {
+				b.Run(fmt.Sprintf("old=%d/recent=%d/%s", oldRows, recentRows, dimension), func(b *testing.B) {
+					ctx := b.Context()
+					store, err := Open(filepath.Join(b.TempDir(), "quota.db"))
+					if err != nil {
+						b.Fatal(err)
 					}
+					b.Cleanup(func() { store.Close() })
+					now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+					store.now = func() time.Time { return now }
+					seed := func(rows int, at time.Time) {
+						b.Helper()
+						if _, err := store.db.ExecContext(ctx, `WITH RECURSIVE seed(n) AS (
+	  SELECT 1 WHERE ?>0 UNION ALL SELECT n+1 FROM seed WHERE n<?
+	) INSERT INTO quota_usage(bucket,at_ns,tokens,pending)
+	  SELECT 'shared', ?, 16, 0 FROM seed`, rows, rows, at.UnixNano()); err != nil {
+							b.Fatal(err)
+						}
+					}
+					seed(oldRows, now.Add(-time.Hour))
+					seed(recentRows, now.Add(-30*time.Second))
+					limits := Limits{RPM: 1_000_000_000, RPD: 1_000_000_000, TPM: 1_000_000_000}
+					switch dimension {
+					case "rpm":
+						limits = Limits{RPM: 1_000_000_000}
+					case "rpd":
+						limits = Limits{RPD: 1_000_000_000}
+					case "tpm":
+						limits = Limits{TPM: 1_000_000_000}
+					}
+					type times struct{ reserve, settle time.Duration }
+					var measurements [workers]times
+					var wg sync.WaitGroup
+					before := store.db.Stats()
+					b.ResetTimer()
+					for worker := range workers {
+						wg.Go(func() {
+							for i := worker; i < b.N; i += workers {
+								start := time.Now()
+								reservation, err := store.Reserve(ctx, "shared", limits, 16)
+								reserved := time.Now()
+								if err != nil {
+									b.Error(err)
+									return
+								}
+								if err := reservation.Settle(ctx, 12); err != nil {
+									b.Error(err)
+									return
+								}
+								measurements[worker].reserve += reserved.Sub(start)
+								measurements[worker].settle += time.Since(reserved)
+							}
+						})
+					}
+					wg.Wait()
+					b.StopTimer()
+					after := store.db.Stats()
+					var total times
+					for _, sample := range measurements {
+						total.reserve += sample.reserve
+						total.settle += sample.settle
+					}
+					b.ReportMetric(float64(total.reserve.Microseconds())/float64(b.N), "reserve-µs/op")
+					b.ReportMetric(float64(total.settle.Microseconds())/float64(b.N), "settle-µs/op")
+					b.ReportMetric(float64((after.WaitDuration-before.WaitDuration).Microseconds())/float64(b.N), "pool-queue-µs/op")
+					b.ReportMetric(float64(after.WaitCount-before.WaitCount)/float64(b.N), "pool-waits/op")
 				})
 			}
-			wg.Wait()
-			b.StopTimer()
-			after := store.db.Stats()
-			var total times
-			for _, sample := range measurements {
-				total.reserve += sample.reserve
-				total.settle += sample.settle
-			}
-			b.ReportMetric(float64(total.reserve.Microseconds())/float64(b.N), "reserve-µs/op")
-			b.ReportMetric(float64(total.settle.Microseconds())/float64(b.N), "settle-µs/op")
-			b.ReportMetric(float64((after.WaitDuration-before.WaitDuration).Microseconds())/float64(b.N), "pool-queue-µs/op")
-			b.ReportMetric(float64(after.WaitCount-before.WaitCount)/float64(b.N), "pool-waits/op")
-		})
+		}
 	}
 }
 
