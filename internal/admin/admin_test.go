@@ -20,19 +20,47 @@ import (
 
 const testKey = "fixture-admin-key"
 
-type loginMock struct{ calls []string }
+type loginMock struct {
+	state string
+	calls []string
+}
 
-func (m *loginMock) Snapshot() codexlogin.Status { return codexlogin.Status{State: "signed_out"} }
+const (
+	testDeviceURL  = "https://example.test/device"
+	testDeviceCode = "ONE-TIME"
+	testBrowserURL = "https://example.test/browser?state=one-time"
+)
+
+func (m *loginMock) Snapshot() codexlogin.Status { return codexlogin.Status{State: m.state} }
 func (m *loginMock) Status(context.Context) (codexlogin.Status, error) {
 	m.calls = append(m.calls, "status")
 	return m.Snapshot(), nil
 }
 func (m *loginMock) Start(_ context.Context, flow string) (codexlogin.Challenge, error) {
 	m.calls = append(m.calls, flow)
-	return codexlogin.Challenge{Type: flow, LoginID: "id", VerificationURL: "https://example.test/device", UserCode: "ONE-TIME"}, nil
+	if m.state == "pending" {
+		return codexlogin.Challenge{}, codexlogin.ErrBusy
+	}
+	m.state = "pending"
+	challenge := codexlogin.Challenge{Type: flow, LoginID: "fixture-login-id"}
+	if flow == "chatgptDeviceCode" {
+		challenge.VerificationURL = testDeviceURL
+		challenge.UserCode = testDeviceCode
+	} else {
+		challenge.AuthURL = testBrowserURL
+	}
+	return challenge, nil
 }
-func (m *loginMock) Cancel(context.Context) error { m.calls = append(m.calls, "cancel"); return nil }
-func (m *loginMock) Logout(context.Context) error { m.calls = append(m.calls, "logout"); return nil }
+func (m *loginMock) Cancel(context.Context) error {
+	m.calls = append(m.calls, "cancel")
+	m.state = "cancelled"
+	return nil
+}
+func (m *loginMock) Logout(context.Context) error {
+	m.calls = append(m.calls, "logout")
+	m.state = "signed_out"
+	return nil
+}
 
 func request(h http.Handler, method, path, user, key string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, nil)
@@ -147,29 +175,77 @@ func TestCodexLoginHTTPFormsAndOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	mock := &loginMock{}
+	mock := &loginMock{state: "signed_out"}
 	h := New(Options{Operator: store, CodexLogin: mock})
+	const dashboardOrigin = "http://192.168.0.33:8180"
+	const cancelButton = `name="action" value="cancel"`
+	const deviceButton = `name="action" value="device"`
+	const statusPath = "/admin/codex-login/status"
 	post := func(action, origin string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("POST", "/admin/codex-login", strings.NewReader("action="+action))
+		r := httptest.NewRequest("POST", dashboardOrigin+"/admin/codex-login", strings.NewReader("action="+action))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		r.Header.Set("Origin", origin)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		return w
 	}
+	assertPage := func(w *httptest.ResponseRecorder, expected ...string) string {
+		t.Helper()
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("status %d, headers %v", w.Code, w.Header())
+		}
+		body := w.Body.String()
+		for _, text := range expected {
+			if !strings.Contains(body, text) {
+				t.Errorf("dashboard missing %q", text)
+			}
+		}
+		return body
+	}
+	assertNoChallenge := func(body string) {
+		t.Helper()
+		for _, secret := range []string{testDeviceCode, testDeviceURL, testBrowserURL, "fixture-login-id"} {
+			if strings.Contains(body, secret) {
+				t.Errorf("dashboard exposed %q outside the start response", secret)
+			}
+		}
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		return request(h, "GET", dashboardOrigin+path, "", "")
+	}
+	const browserButton = `name="action" value="browser"`
+	const browserDetailsStart = "<details>\n      <summary>로컬 브라우저 로그인</summary>"
+	body := assertPage(get("/admin/"), deviceButton, browserButton, browserDetailsStart)
+	primary, details, _ := strings.Cut(body, browserDetailsStart)
+	browserDetails, _, _ := strings.Cut(details, "</details>")
+	if !strings.Contains(primary, deviceButton) || !strings.Contains(browserDetails, browserButton) {
+		t.Error("device login should precede the collapsed browser option")
+	}
 	if w := post("device", "https://other.test"); w.Code != http.StatusForbidden {
-		t.Fatalf("foreign origin status %d", w.Code)
+		t.Fatalf("foreign start status %d", w.Code)
 	}
-	if w := post("device", "http://example.com"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ONE-TIME") {
-		t.Fatalf("device login: %d %s", w.Code, w.Body.String())
+	assertPage(post("device", dashboardOrigin), testDeviceCode, testDeviceURL, cancelButton, statusPath+"#codex")
+	for _, path := range []string{"/admin/", statusPath} {
+		body := assertPage(get(path), "<strong>pending</strong>", cancelButton, statusPath+"#codex")
+		assertNoChallenge(body)
+		if strings.Contains(body, deviceButton) {
+			t.Errorf("%s offered a new login while pending", path)
+		}
 	}
-	if w := post("cancel", "http://example.com"); w.Code != http.StatusOK {
-		t.Fatalf("cancel status %d", w.Code)
+	if w := post("cancel", "https://other.test"); w.Code != http.StatusForbidden {
+		t.Fatalf("foreign cancel status %d", w.Code)
 	}
-	if w := post("logout", "http://example.com"); w.Code != http.StatusOK {
-		t.Fatalf("logout status %d", w.Code)
+	body = assertPage(post("cancel", dashboardOrigin), "<strong>cancelled</strong>", deviceButton)
+	assertNoChallenge(body)
+	if strings.Contains(body, cancelButton) {
+		t.Error("dashboard offered cancellation after the attempt was cancelled")
 	}
-	if strings.Join(mock.calls, ",") != "chatgptDeviceCode,cancel,logout" {
+	assertPage(post("device", dashboardOrigin), testDeviceCode, testDeviceURL)
+	assertPage(post("cancel", dashboardOrigin), deviceButton)
+	assertPage(post("browser", dashboardOrigin), testBrowserURL, cancelButton)
+	assertNoChallenge(assertPage(get(statusPath), "<strong>pending</strong>", cancelButton))
+	assertNoChallenge(assertPage(post("logout", dashboardOrigin), "<strong>signed_out</strong>"))
+	if strings.Join(mock.calls, ",") != "chatgptDeviceCode,status,cancel,chatgptDeviceCode,cancel,chatgpt,status,logout" {
 		t.Fatalf("calls %v", mock.calls)
 	}
 }
