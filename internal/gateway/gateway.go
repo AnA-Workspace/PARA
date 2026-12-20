@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,22 +54,11 @@ type gateway struct {
 // candidateRegistry owns discovery and request eligibility; routeSelector only
 // orders already-eligible candidates for dispatch.
 type candidateRegistry interface {
-	Discover(model string) []catalog.Candidate
-	Eligible([]catalog.Candidate, chatRequest, time.Time) []catalog.Candidate
+	EligibleCandidates(model string, required catalog.Capabilities, now time.Time) ([]catalog.Candidate, bool)
 }
 
 type routeSelector interface {
 	Select([]catalog.Candidate, string)
-}
-
-type configRegistry struct{ config *catalog.Config }
-
-func (r configRegistry) Discover(model string) []catalog.Candidate {
-	return r.config.Candidates(model)
-}
-
-func (configRegistry) Eligible(candidates []catalog.Candidate, req chatRequest, now time.Time) []catalog.Candidate {
-	return slices.DeleteFunc(candidates, func(c catalog.Candidate) bool { return !req.supported(c.Capabilities(now)) })
 }
 
 // Handler serves the OpenAI API and exposes a separate local state snapshot.
@@ -105,7 +93,7 @@ func newHandler(config *catalog.Config, store *quota.Store, log *slog.Logger, cl
 		cooldownDirty: make(map[string]bool),
 		circuits:      make(map[string]breaker), observed: make(map[string]observations), mux: http.NewServeMux(),
 	}
-	g.registry = configRegistry{config: config}
+	g.registry = config
 	g.selector = g
 	g.mux.HandleFunc("/v1/models", g.auth(http.MethodGet, g.models))
 	g.mux.HandleFunc("/v1/chat/completions", g.auth(http.MethodPost, g.chat))
@@ -161,7 +149,8 @@ func (g *gateway) models(w http.ResponseWriter, _ *http.Request) {
 	}
 	data := []model{}
 	now := time.Now()
-	for _, candidate := range g.config.Candidates(catalog.Auto) {
+	candidates, _ := g.config.EligibleCandidates(catalog.Auto, catalog.Capabilities{}, now)
+	for _, candidate := range candidates {
 		if g.isDisabled(candidate.Provider) {
 			continue
 		}
@@ -229,13 +218,11 @@ func (g *gateway) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), RequestTimeout)
 	defer cancel()
-	discovered := g.registry.Discover(req.model)
-	if req.model != catalog.Auto && len(discovered) == 0 {
+	candidates, available := g.registry.EligibleCandidates(req.model, req.requiredCapabilities(), time.Now())
+	if req.model != catalog.Auto && !available {
 		writeError(w, http.StatusNotFound, "model_not_found", "The requested model is unavailable.", nil)
 		return
 	}
-	now := time.Now()
-	candidates := g.registry.Eligible(discovered, req, now)
 	if len(candidates) == 0 && (req.tools || req.jsonMode) {
 		writeError(w, http.StatusBadRequest, "unsupported_capability", "요청한 기능과 스트리밍 모드를 지원하는 검증된 경로가 없습니다.", nil)
 		return
@@ -365,7 +352,7 @@ func (g *gateway) attempt(ctx context.Context, w http.ResponseWriter, c catalog.
 	acquired := false
 	if reason := g.blocked(c); reason != "" {
 		resultState.reason = reason
-	} else if !req.supported(c.Capabilities(start)) {
+	} else if !c.Capabilities(start).Supports(req.requiredCapabilities()) {
 		resultState.reason = "capability_expired"
 	} else if t, resultState.reason = g.acquire(c, start); resultState.reason == "" {
 		acquired = true

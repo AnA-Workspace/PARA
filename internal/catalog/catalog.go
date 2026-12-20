@@ -55,13 +55,7 @@ type Config struct {
 // Candidates returns a copy in provider/model declaration order, or at most
 // one exact pinned match. Recheck freshness even on long-running servers.
 func (c *Config) Candidates(id string) []Candidate {
-	now := time.Now()
-	var matches []Candidate
-	for _, r := range c.routes {
-		if (id == Auto || id == r.ID()) && r.Verified(now) {
-			matches = append(matches, r)
-		}
-	}
+	matches, _ := c.EligibleCandidates(id, Capabilities{}, time.Now())
 	return matches
 }
 
@@ -71,7 +65,7 @@ func (r Candidate) Verified(now time.Time) bool {
 }
 
 func current(date, now time.Time) bool {
-	return !date.IsZero() && !now.Before(date) && now.Before(date.AddDate(0, 0, verificationDays))
+	return !date.IsZero() && !now.Before(date) && !expired(date, now)
 }
 
 // Models returns public IDs. An empty catalog has no auto route.
@@ -302,13 +296,14 @@ func (c *Config) addModels(p provider, key string, limits Limits, now time.Time,
 		if key == "" && review.Status == "ready" {
 			review.Status = "missing_key"
 		}
-		c.review = append(c.review, review)
 		if !r.Verified(now) && !audit && !(allowExpired && !date.IsZero() && !now.Before(date)) {
 			return fmt.Errorf("%s model %d: current free verification required", p.ID, i+1)
 		}
 		if r.Verified(now) && review.Status == "ready" {
 			c.routes = append(c.routes, r)
+			review.routeIndex = len(c.routes)
 		}
+		c.review = append(c.review, review)
 	}
 	return nil
 }
